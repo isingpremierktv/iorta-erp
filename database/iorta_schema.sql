@@ -1,5 +1,5 @@
 -- =====================================================================
--- iOrta ERP  -  database schema, draft 6
+-- iOrta ERP  -  database schema, draft 7
 -- Scope: Phase 0 (foundation) and Phase 1 (branch POS, rooms and rates,
 --        kitchen and F&B inventory, central purchasing, transfers,
 --        purchase forecasting, sync and audit)
@@ -12,6 +12,8 @@
 --                  preventive maintenance)
 -- v6 (2026-12-22): attendance (DTR), biometrics, scheduling, leave,
 --                  overtime, login sessions gated by punch-in
+-- v7 (2026-12-22): HRIS details, payroll with PH contribution and tax
+--                  tables, CDS (payables, checks, petty cash), accounting
 -- Target: MariaDB 10.11 or newer
 --
 -- Conventions
@@ -2369,5 +2371,757 @@ INSERT INTO hr_leave_type (code, name, paid, annual_days, statutory) VALUES
   ('SPL','Solo parent leave',1,7,1),
   ('VAWC','VAWC leave',1,10,1),
   ('LWOP','Leave without pay',0,NULL,0);
+
+-- =====================================================================
+-- v7: HRIS details, Payroll, CDS (payables, checks, petty cash), Accounting
+-- =====================================================================
+
+-- ---------------- HRIS ----------------
+CREATE TABLE hr_employee_profile (
+  employee_id        INT UNSIGNED NOT NULL,
+  birth_date         DATE         NULL,
+  sex                ENUM('male','female') NULL,
+  civil_status       ENUM('single','married','widowed','separated') NULL,
+  address            VARCHAR(255) NULL,
+  mobile             VARCHAR(20)  NULL,
+  email              VARCHAR(120) NULL,
+  emergency_contact  VARCHAR(120) NULL,
+  emergency_mobile   VARCHAR(20)  NULL,
+  tin                VARCHAR(20)  NULL,
+  sss_no             VARCHAR(20)  NULL,
+  philhealth_no      VARCHAR(20)  NULL,
+  pagibig_no         VARCHAR(20)  NULL,
+  employment_type    ENUM('probationary','regular','contractual','project','seasonal','part_time') NOT NULL DEFAULT 'probationary',
+  regularized_on     DATE         NULL,
+  is_min_wage_earner BOOLEAN      NOT NULL DEFAULT FALSE COMMENT 'MWE: basic, holiday, OT and night diff pay are tax-exempt',
+  bank_name          VARCHAR(60)  NULL,
+  bank_account_no    VARCHAR(40)  NULL,
+  photo_path         VARCHAR(255) NULL,
+  row_version        BIGINT UNSIGNED NOT NULL DEFAULT 0,
+  PRIMARY KEY (employee_id),
+  CONSTRAINT fk_prof_employee FOREIGN KEY (employee_id) REFERENCES hr_employee (id)
+) ENGINE=InnoDB;
+
+-- Every change of branch, position, status or pay basis, with its date.
+CREATE TABLE hr_employment_event (
+  id            INT UNSIGNED NOT NULL AUTO_INCREMENT,
+  employee_id   INT UNSIGNED NOT NULL,
+  effective_on  DATE         NOT NULL,
+  event_type    ENUM('hired','regularized','transferred','promoted','demoted','status_change','suspended','separated','rehired') NOT NULL,
+  branch_id     INT UNSIGNED NULL,
+  position_id   INT UNSIGNED NULL,
+  separation_reason ENUM('resigned','end_of_contract','terminated_just_cause','terminated_authorized_cause','retired','awol','deceased') NULL,
+  memo          VARCHAR(255) NULL,
+  recorded_by   INT UNSIGNED NOT NULL,
+  recorded_at   DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  PRIMARY KEY (id),
+  KEY ix_empev (employee_id, effective_on),
+  CONSTRAINT fk_empev_employee FOREIGN KEY (employee_id) REFERENCES hr_employee (id),
+  CONSTRAINT fk_empev_branch   FOREIGN KEY (branch_id)   REFERENCES org_branch (id),
+  CONSTRAINT fk_empev_position FOREIGN KEY (position_id) REFERENCES hr_position (id),
+  CONSTRAINT fk_empev_user     FOREIGN KEY (recorded_by) REFERENCES sec_user (id)
+) ENGINE=InnoDB;
+
+-- 201 file: contracts, IDs, NBI clearance, health certificates (with expiry,
+-- important for food handlers), memos.
+CREATE TABLE hr_document (
+  id            INT UNSIGNED NOT NULL AUTO_INCREMENT,
+  employee_id   INT UNSIGNED NOT NULL,
+  doc_type      ENUM('contract','government_id','nbi_clearance','health_certificate','medical','certificate','memo','nte','other') NOT NULL,
+  title         VARCHAR(120) NOT NULL,
+  file_path     VARCHAR(255) NOT NULL,
+  issued_on     DATE         NULL,
+  expires_on    DATE         NULL,
+  uploaded_by   INT UNSIGNED NOT NULL,
+  uploaded_at   DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  PRIMARY KEY (id),
+  KEY ix_doc_expiry (expires_on),
+  CONSTRAINT fk_doc_employee FOREIGN KEY (employee_id) REFERENCES hr_employee (id),
+  CONSTRAINT fk_doc_user     FOREIGN KEY (uploaded_by) REFERENCES sec_user (id)
+) ENGINE=InnoDB;
+
+-- Notices to explain, hearings, sanctions (due process trail).
+CREATE TABLE hr_incident (
+  id            INT UNSIGNED NOT NULL AUTO_INCREMENT,
+  employee_id   INT UNSIGNED NOT NULL,
+  incident_date DATE         NOT NULL,
+  category      ENUM('tardiness','absence','cash_shortage','misconduct','policy_violation','performance','other') NOT NULL,
+  description   VARCHAR(1000) NOT NULL,
+  nte_served_on DATE         NULL,
+  reply_received_on DATE     NULL,
+  decision      ENUM('pending','cleared','verbal_warning','written_warning','suspension','termination') NOT NULL DEFAULT 'pending',
+  suspension_days TINYINT UNSIGNED NULL,
+  decided_by    INT UNSIGNED NULL,
+  decided_on    DATE         NULL,
+  PRIMARY KEY (id),
+  KEY ix_incident_emp (employee_id, incident_date),
+  CONSTRAINT fk_inc_employee FOREIGN KEY (employee_id) REFERENCES hr_employee (id),
+  CONSTRAINT fk_inc_decider  FOREIGN KEY (decided_by)  REFERENCES sec_user (id)
+) ENGINE=InnoDB;
+
+-- ---------------- PAYROLL ----------------
+-- Pay rate history. Daily-paid (most branch staff) or monthly-paid.
+CREATE TABLE pay_rate (
+  id             INT UNSIGNED  NOT NULL AUTO_INCREMENT,
+  employee_id    INT UNSIGNED  NOT NULL,
+  effective_from DATE          NOT NULL,
+  basis          ENUM('daily','monthly','hourly') NOT NULL,
+  rate           DECIMAL(12,2) NOT NULL,
+  days_per_year  DECIMAL(6,2)  NOT NULL DEFAULT 313 COMMENT 'Factor for monthly <-> daily conversion',
+  reason         VARCHAR(120)  NULL COMMENT 'Wage order, promotion, regularization ...',
+  approved_by    INT UNSIGNED  NOT NULL,
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_payrate (employee_id, effective_from),
+  CONSTRAINT fk_payrate_employee FOREIGN KEY (employee_id) REFERENCES hr_employee (id),
+  CONSTRAINT fk_payrate_user     FOREIGN KEY (approved_by) REFERENCES sec_user (id),
+  CONSTRAINT ck_payrate          CHECK (rate > 0)
+) ENGINE=InnoDB;
+
+-- Earnings and deductions are ROWS, not columns (fixes spread_pay).
+CREATE TABLE pay_component (
+  id              INT UNSIGNED NOT NULL AUTO_INCREMENT,
+  code            VARCHAR(20)  NOT NULL,
+  name            VARCHAR(80)  NOT NULL,
+  kind            ENUM('earning','deduction','employer_share','info') NOT NULL,
+  taxable         BOOLEAN      NOT NULL DEFAULT TRUE,
+  counts_for_13th BOOLEAN      NOT NULL DEFAULT FALSE COMMENT 'Part of basic pay for the 13th month',
+  is_de_minimis   BOOLEAN      NOT NULL DEFAULT FALSE,
+  is_statutory    BOOLEAN      NOT NULL DEFAULT FALSE,
+  gl_account_id   INT UNSIGNED NULL,
+  sort_order      SMALLINT     NOT NULL DEFAULT 100,
+  active          BOOLEAN      NOT NULL DEFAULT TRUE,
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_paycomp_code (code)
+) ENGINE=InnoDB;
+
+-- Pay multipliers by day type (Labor Code): stored as data so a new rule
+-- needs no code change.
+CREATE TABLE pay_premium_rule (
+  day_type       ENUM('regular','rest_day','special_holiday','special_holiday_rest_day','regular_holiday','regular_holiday_rest_day','double_holiday','double_holiday_rest_day') NOT NULL,
+  is_overtime    BOOLEAN       NOT NULL,
+  multiplier     DECIMAL(6,4)  NOT NULL COMMENT 'Of the hourly rate',
+  night_diff_pct DECIMAL(5,2)  NOT NULL DEFAULT 10.00 COMMENT 'Added on hours between 10 PM and 6 AM',
+  effective_from DATE          NOT NULL DEFAULT '2000-01-01',
+  PRIMARY KEY (day_type, is_overtime, effective_from)
+) ENGINE=InnoDB;
+
+-- Government contribution tables (SSS, PhilHealth, Pag-IBIG) with
+-- effective dates. Next year's table is a new set of rows, not code.
+CREATE TABLE pay_contrib_table (
+  id             INT UNSIGNED NOT NULL AUTO_INCREMENT,
+  agency         ENUM('sss','philhealth','pagibig') NOT NULL,
+  effective_from DATE         NOT NULL,
+  effective_to   DATE         NULL,
+  reference      VARCHAR(120) NULL COMMENT 'Circular number',
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_contrib_table (agency, effective_from)
+) ENGINE=InnoDB;
+
+CREATE TABLE pay_contrib_bracket (
+  table_id      INT UNSIGNED  NOT NULL,
+  salary_from   DECIMAL(12,2) NOT NULL,
+  salary_to     DECIMAL(12,2) NULL COMMENT 'NULL = and above',
+  base_amount   DECIMAL(12,2) NULL COMMENT 'SSS monthly salary credit, or fixed base; NULL = use actual salary',
+  base_cap      DECIMAL(12,2) NULL COMMENT 'Cap on the base, e.g. Pag-IBIG 10,000',
+  ee_rate_pct   DECIMAL(6,3)  NOT NULL DEFAULT 0,
+  er_rate_pct   DECIMAL(6,3)  NOT NULL DEFAULT 0,
+  ee_fixed      DECIMAL(12,2) NULL COMMENT 'Fixed amount overrides the rate',
+  er_fixed      DECIMAL(12,2) NULL,
+  ec_amount     DECIMAL(12,2) NOT NULL DEFAULT 0 COMMENT 'SSS employees compensation (employer)',
+  mpf_base      DECIMAL(12,2) NOT NULL DEFAULT 0 COMMENT 'SSS: part of the MSC that goes to the MySSS Pension Booster',
+  PRIMARY KEY (table_id, salary_from),
+  CONSTRAINT fk_cb_table FOREIGN KEY (table_id) REFERENCES pay_contrib_table (id)
+) ENGINE=InnoDB;
+
+-- Withholding tax on compensation (BIR), by pay frequency.
+CREATE TABLE pay_tax_table (
+  id             INT UNSIGNED NOT NULL AUTO_INCREMENT,
+  frequency      ENUM('daily','weekly','semi_monthly','monthly') NOT NULL,
+  effective_from DATE         NOT NULL,
+  reference      VARCHAR(120) NULL,
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_tax_table (frequency, effective_from)
+) ENGINE=InnoDB;
+
+CREATE TABLE pay_tax_bracket (
+  table_id      INT UNSIGNED  NOT NULL,
+  over_amount   DECIMAL(12,2) NOT NULL COMMENT 'Taxable compensation above this ...',
+  fixed_tax     DECIMAL(12,2) NOT NULL,
+  rate_pct      DECIMAL(5,2)  NOT NULL COMMENT '... pays fixed_tax + rate on the excess over over_amount',
+  PRIMARY KEY (table_id, over_amount),
+  CONSTRAINT fk_tb_table FOREIGN KEY (table_id) REFERENCES pay_tax_table (id)
+) ENGINE=InnoDB;
+
+CREATE TABLE pay_period (
+  id            INT UNSIGNED NOT NULL AUTO_INCREMENT,
+  company_id    INT UNSIGNED NOT NULL,
+  frequency     ENUM('weekly','semi_monthly','monthly','special') NOT NULL,
+  period_from   DATE         NOT NULL,
+  period_to     DATE         NOT NULL,
+  pay_date      DATE         NOT NULL,
+  run_type      ENUM('regular','13th_month','final_pay','adjustment') NOT NULL DEFAULT 'regular',
+  status        ENUM('open','computed','approved','paid','locked') NOT NULL DEFAULT 'open',
+  computed_at   DATETIME(3)  NULL,
+  approved_by   INT UNSIGNED NULL,
+  approved_at   DATETIME(3)  NULL,
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_period (company_id, run_type, period_from, period_to),
+  CONSTRAINT fk_pp_company  FOREIGN KEY (company_id)  REFERENCES org_company (id),
+  CONSTRAINT fk_pp_approver FOREIGN KEY (approved_by) REFERENCES sec_user (id),
+  CONSTRAINT ck_pp_dates    CHECK (period_to >= period_from)
+) ENGINE=InnoDB;
+
+-- One payslip per employee per period (totals), lines below.
+CREATE TABLE pay_slip (
+  id              UUID          NOT NULL,
+  period_id       INT UNSIGNED  NOT NULL,
+  employee_id     INT UNSIGNED  NOT NULL,
+  branch_id       INT UNSIGNED  NOT NULL COMMENT 'Cost goes to this branch',
+  pay_rate_id     INT UNSIGNED  NOT NULL,
+  days_worked     DECIMAL(6,2)  NOT NULL DEFAULT 0,
+  gross_pay       DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  taxable_pay     DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  total_deductions DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  net_pay         DECIMAL(12,2) AS (gross_pay - total_deductions) STORED,
+  status          ENUM('draft','final','released','voided') NOT NULL DEFAULT 'draft',
+  released_at     DATETIME(3)   NULL,
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_slip (period_id, employee_id),
+  CONSTRAINT fk_slip_period   FOREIGN KEY (period_id)   REFERENCES pay_period (id),
+  CONSTRAINT fk_slip_employee FOREIGN KEY (employee_id) REFERENCES hr_employee (id),
+  CONSTRAINT fk_slip_branch   FOREIGN KEY (branch_id)   REFERENCES org_branch (id),
+  CONSTRAINT fk_slip_rate     FOREIGN KEY (pay_rate_id) REFERENCES pay_rate (id)
+) ENGINE=InnoDB;
+
+CREATE TABLE pay_slip_line (
+  id            UUID          NOT NULL,
+  slip_id       UUID          NOT NULL,
+  component_id  INT UNSIGNED  NOT NULL,
+  quantity      DECIMAL(10,2) NULL COMMENT 'Days, hours or minutes',
+  rate          DECIMAL(12,4) NULL,
+  amount        DECIMAL(12,2) NOT NULL,
+  loan_id       INT UNSIGNED  NULL,
+  note          VARCHAR(120)  NULL,
+  PRIMARY KEY (id),
+  KEY ix_slipline (slip_id),
+  CONSTRAINT fk_sl_slip      FOREIGN KEY (slip_id)      REFERENCES pay_slip (id) ON DELETE CASCADE,
+  CONSTRAINT fk_sl_component FOREIGN KEY (component_id) REFERENCES pay_component (id)
+) ENGINE=InnoDB;
+
+-- SSS and Pag-IBIG salary loans, company cash advances, shortages.
+CREATE TABLE pay_loan (
+  id             INT UNSIGNED  NOT NULL AUTO_INCREMENT,
+  employee_id    INT UNSIGNED  NOT NULL,
+  loan_type      ENUM('sss_salary','sss_calamity','pagibig_multipurpose','pagibig_calamity','cash_advance','cash_shortage','other') NOT NULL,
+  reference_no   VARCHAR(40)   NULL,
+  principal      DECIMAL(12,2) NOT NULL,
+  amortization   DECIMAL(12,2) NOT NULL COMMENT 'Deducted per pay period',
+  start_period_id INT UNSIGNED NULL,
+  balance        DECIMAL(12,2) NOT NULL,
+  status         ENUM('active','paid','suspended','written_off') NOT NULL DEFAULT 'active',
+  incident_id    INT UNSIGNED  NULL COMMENT 'For cash shortages, the incident record',
+  approved_by    INT UNSIGNED  NOT NULL,
+  created_at     DATETIME(3)   NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  PRIMARY KEY (id),
+  CONSTRAINT fk_loan_employee FOREIGN KEY (employee_id)     REFERENCES hr_employee (id),
+  CONSTRAINT fk_loan_period   FOREIGN KEY (start_period_id) REFERENCES pay_period (id),
+  CONSTRAINT fk_loan_incident FOREIGN KEY (incident_id)     REFERENCES hr_incident (id),
+  CONSTRAINT fk_loan_user     FOREIGN KEY (approved_by)     REFERENCES sec_user (id),
+  CONSTRAINT ck_loan          CHECK (principal > 0 AND amortization > 0 AND balance >= 0 AND balance <= principal)
+) ENGINE=InnoDB;
+
+ALTER TABLE pay_slip_line
+  ADD CONSTRAINT fk_sl_loan FOREIGN KEY (loan_id) REFERENCES pay_loan (id);
+
+-- ---------------- CDS: bank, payables, checks, petty cash ----------------
+CREATE TABLE fin_bank_account (
+  id             INT UNSIGNED NOT NULL AUTO_INCREMENT,
+  company_id     INT UNSIGNED NOT NULL,
+  bank_name      VARCHAR(60)  NOT NULL,
+  account_name   VARCHAR(120) NOT NULL,
+  account_no_masked VARCHAR(30) NOT NULL COMMENT 'Last digits only',
+  gl_account_id  INT UNSIGNED NULL,
+  active         BOOLEAN      NOT NULL DEFAULT TRUE,
+  PRIMARY KEY (id),
+  CONSTRAINT fk_bank_company FOREIGN KEY (company_id) REFERENCES org_company (id)
+) ENGINE=InnoDB;
+
+CREATE TABLE fin_check_book (
+  id              INT UNSIGNED NOT NULL AUTO_INCREMENT,
+  bank_account_id INT UNSIGNED NOT NULL,
+  first_no        INT UNSIGNED NOT NULL,
+  last_no         INT UNSIGNED NOT NULL,
+  next_no         INT UNSIGNED NOT NULL,
+  received_on     DATE         NOT NULL,
+  status          ENUM('active','used_up','cancelled') NOT NULL DEFAULT 'active',
+  PRIMARY KEY (id),
+  CONSTRAINT fk_cb_bank  FOREIGN KEY (bank_account_id) REFERENCES fin_bank_account (id),
+  CONSTRAINT ck_cb_range CHECK (last_no >= first_no AND next_no BETWEEN first_no AND last_no + 1)
+) ENGINE=InnoDB;
+
+-- Supplier bill (the supplier's invoice), linked to the delivery for the
+-- three-way match: purchase order, receipt, bill.
+CREATE TABLE ap_bill (
+  id             UUID          NOT NULL,
+  supplier_id    INT UNSIGNED  NOT NULL,
+  branch_id      INT UNSIGNED  NOT NULL COMMENT 'Where the cost belongs',
+  supplier_invoice_no VARCHAR(40) NOT NULL,
+  bill_date      DATE          NOT NULL,
+  due_date       DATE          NOT NULL,
+  order_id       UUID          NULL,
+  receipt_id     UUID          NULL,
+  vatable_amount DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  vat_amount     DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  non_vat_amount DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  ewt_atc        VARCHAR(10)   NULL COMMENT 'BIR alphanumeric tax code for expanded withholding, e.g. WC158',
+  ewt_rate_pct   DECIMAL(5,2)  NOT NULL DEFAULT 0,
+  ewt_amount     DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  total_amount   DECIMAL(12,2) AS (vatable_amount + vat_amount + non_vat_amount) STORED,
+  amount_payable DECIMAL(12,2) AS (vatable_amount + vat_amount + non_vat_amount - ewt_amount) STORED,
+  amount_paid    DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  match_status   ENUM('not_applicable','matched','qty_mismatch','price_mismatch') NOT NULL DEFAULT 'not_applicable',
+  status         ENUM('draft','approved','partly_paid','paid','voided') NOT NULL DEFAULT 'draft',
+  approved_by    INT UNSIGNED  NULL,
+  created_by     INT UNSIGNED  NOT NULL,
+  created_at     DATETIME(3)   NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_supplier_invoice (supplier_id, supplier_invoice_no),
+  KEY ix_bill_due (status, due_date),
+  CONSTRAINT fk_bill_supplier FOREIGN KEY (supplier_id) REFERENCES pur_supplier (id),
+  CONSTRAINT fk_bill_branch   FOREIGN KEY (branch_id)   REFERENCES org_branch (id),
+  CONSTRAINT fk_bill_order    FOREIGN KEY (order_id)    REFERENCES pur_order (id),
+  CONSTRAINT fk_bill_receipt  FOREIGN KEY (receipt_id)  REFERENCES pur_receipt (id),
+  CONSTRAINT fk_bill_approver FOREIGN KEY (approved_by) REFERENCES sec_user (id),
+  CONSTRAINT fk_bill_creator  FOREIGN KEY (created_by)  REFERENCES sec_user (id)
+) ENGINE=InnoDB;
+
+CREATE TABLE ap_bill_line (
+  id            UUID          NOT NULL,
+  bill_id       UUID          NOT NULL,
+  description   VARCHAR(200)  NOT NULL,
+  gl_account_id INT UNSIGNED  NOT NULL COMMENT 'Expense, inventory or asset account',
+  branch_id     INT UNSIGNED  NOT NULL,
+  amount        DECIMAL(12,2) NOT NULL COMMENT 'Net of VAT',
+  vat_code      ENUM('vatable','exempt','zero_rated','non_vat') NOT NULL DEFAULT 'vatable',
+  receipt_line_id UUID        NULL,
+  asset_id      UUID          NULL COMMENT 'When the bill buys a tagged asset',
+  PRIMARY KEY (id),
+  CONSTRAINT fk_bl_bill    FOREIGN KEY (bill_id)         REFERENCES ap_bill (id) ON DELETE CASCADE,
+  CONSTRAINT fk_bl_branch  FOREIGN KEY (branch_id)       REFERENCES org_branch (id),
+  CONSTRAINT fk_bl_rcpt    FOREIGN KEY (receipt_line_id) REFERENCES pur_receipt_line (id),
+  CONSTRAINT fk_bl_asset   FOREIGN KEY (asset_id)        REFERENCES ast_asset (id)
+) ENGINE=InnoDB;
+
+-- A check, bank transfer or cash payment to a supplier or other payee.
+CREATE TABLE ap_payment (
+  id              UUID          NOT NULL,
+  voucher_no      VARCHAR(20)   NOT NULL COMMENT 'Check/disbursement voucher number',
+  payee_supplier_id INT UNSIGNED NULL,
+  payee_name      VARCHAR(150)  NOT NULL,
+  method          ENUM('check','bank_transfer','cash','ewallet') NOT NULL,
+  bank_account_id INT UNSIGNED  NULL,
+  check_no        INT UNSIGNED  NULL,
+  check_date      DATE          NULL COMMENT 'Can be post-dated',
+  amount          DECIMAL(12,2) NOT NULL,
+  memo            VARCHAR(255)  NULL,
+  status          ENUM('draft','approved','printed','released','cleared','voided','stale') NOT NULL DEFAULT 'draft',
+  prepared_by     INT UNSIGNED  NOT NULL,
+  approved_by     INT UNSIGNED  NULL,
+  released_to     VARCHAR(120)  NULL,
+  released_at     DATETIME(3)   NULL,
+  cleared_on      DATE          NULL,
+  void_reason     VARCHAR(200)  NULL,
+  created_at      DATETIME(3)   NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_voucher (voucher_no),
+  UNIQUE KEY uq_check (bank_account_id, check_no),
+  CONSTRAINT fk_apay_supplier FOREIGN KEY (payee_supplier_id) REFERENCES pur_supplier (id),
+  CONSTRAINT fk_apay_bank     FOREIGN KEY (bank_account_id)   REFERENCES fin_bank_account (id),
+  CONSTRAINT fk_apay_prep     FOREIGN KEY (prepared_by)       REFERENCES sec_user (id),
+  CONSTRAINT fk_apay_appr     FOREIGN KEY (approved_by)       REFERENCES sec_user (id),
+  CONSTRAINT ck_apay_check    CHECK (method <> 'check' OR (bank_account_id IS NOT NULL AND check_no IS NOT NULL AND check_date IS NOT NULL)),
+  CONSTRAINT ck_apay_amount   CHECK (amount > 0),
+  CONSTRAINT ck_apay_sod      CHECK (approved_by IS NULL OR approved_by <> prepared_by)
+) ENGINE=InnoDB;
+
+CREATE TABLE ap_payment_allocation (
+  payment_id    UUID          NOT NULL,
+  bill_id       UUID          NOT NULL,
+  amount        DECIMAL(12,2) NOT NULL,
+  PRIMARY KEY (payment_id, bill_id),
+  CONSTRAINT fk_alloc_payment FOREIGN KEY (payment_id) REFERENCES ap_payment (id),
+  CONSTRAINT fk_alloc_bill    FOREIGN KEY (bill_id)    REFERENCES ap_bill (id),
+  CONSTRAINT ck_alloc         CHECK (amount > 0)
+) ENGINE=InnoDB;
+
+-- BIR Form 2307 issued to suppliers for tax withheld.
+CREATE TABLE ap_ewt_certificate (
+  id            INT UNSIGNED  NOT NULL AUTO_INCREMENT,
+  supplier_id   INT UNSIGNED  NOT NULL,
+  quarter_start DATE          NOT NULL,
+  income_amount DECIMAL(12,2) NOT NULL,
+  tax_withheld  DECIMAL(12,2) NOT NULL,
+  issued_on     DATE          NULL,
+  file_path     VARCHAR(255)  NULL,
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_2307 (supplier_id, quarter_start),
+  CONSTRAINT fk_2307_supplier FOREIGN KEY (supplier_id) REFERENCES pur_supplier (id)
+) ENGINE=InnoDB;
+
+-- Imprest petty cash per branch.
+CREATE TABLE fin_petty_cash_fund (
+  id             INT UNSIGNED  NOT NULL AUTO_INCREMENT,
+  branch_id      INT UNSIGNED  NOT NULL,
+  custodian_employee_id INT UNSIGNED NOT NULL,
+  imprest_amount DECIMAL(12,2) NOT NULL,
+  gl_account_id  INT UNSIGNED  NULL,
+  active         BOOLEAN       NOT NULL DEFAULT TRUE,
+  PRIMARY KEY (id),
+  CONSTRAINT fk_pcf_branch    FOREIGN KEY (branch_id)             REFERENCES org_branch (id),
+  CONSTRAINT fk_pcf_custodian FOREIGN KEY (custodian_employee_id) REFERENCES hr_employee (id)
+) ENGINE=InnoDB;
+
+CREATE TABLE fin_petty_cash_replenishment (
+  id            UUID          NOT NULL,
+  fund_id       INT UNSIGNED  NOT NULL,
+  requested_at  DATETIME(3)   NOT NULL,
+  amount        DECIMAL(12,2) NOT NULL,
+  payment_id    UUID          NULL COMMENT 'The check or transfer that refilled the fund',
+  status        ENUM('requested','approved','paid','rejected') NOT NULL DEFAULT 'requested',
+  PRIMARY KEY (id),
+  CONSTRAINT fk_pcr_fund    FOREIGN KEY (fund_id)    REFERENCES fin_petty_cash_fund (id),
+  CONSTRAINT fk_pcr_payment FOREIGN KEY (payment_id) REFERENCES ap_payment (id)
+) ENGINE=InnoDB;
+
+CREATE TABLE fin_petty_cash_voucher (
+  id            UUID          NOT NULL,
+  fund_id       INT UNSIGNED  NOT NULL,
+  voucher_no    VARCHAR(20)   NOT NULL,
+  spent_on      DATE          NOT NULL,
+  payee         VARCHAR(120)  NOT NULL,
+  description   VARCHAR(200)  NOT NULL,
+  gl_account_id INT UNSIGNED  NOT NULL,
+  amount        DECIMAL(12,2) NOT NULL,
+  vat_amount    DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  receipt_photo VARCHAR(255)  NULL COMMENT 'Photo of the official receipt or invoice',
+  supplier_tin  VARCHAR(20)   NULL COMMENT 'Needed to claim input VAT',
+  purchase_receipt_id UUID    NULL COMMENT 'If stock was bought, the receiving record',
+  replenishment_id UUID       NULL,
+  status        ENUM('draft','approved','replenished','voided') NOT NULL DEFAULT 'draft',
+  recorded_by   INT UNSIGNED  NOT NULL,
+  approved_by   INT UNSIGNED  NULL,
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_pcv (fund_id, voucher_no),
+  CONSTRAINT fk_pcv_fund   FOREIGN KEY (fund_id)             REFERENCES fin_petty_cash_fund (id),
+  CONSTRAINT fk_pcv_rcpt   FOREIGN KEY (purchase_receipt_id) REFERENCES pur_receipt (id),
+  CONSTRAINT fk_pcv_repl   FOREIGN KEY (replenishment_id)    REFERENCES fin_petty_cash_replenishment (id),
+  CONSTRAINT fk_pcv_user   FOREIGN KEY (recorded_by)         REFERENCES sec_user (id),
+  CONSTRAINT fk_pcv_appr   FOREIGN KEY (approved_by)         REFERENCES sec_user (id),
+  CONSTRAINT ck_pcv_amount CHECK (amount > 0)
+) ENGINE=InnoDB;
+
+-- ---------------- ACCOUNTING ----------------
+CREATE TABLE acc_account (
+  id            INT UNSIGNED NOT NULL AUTO_INCREMENT,
+  code          VARCHAR(20)  NOT NULL,
+  name          VARCHAR(120) NOT NULL,
+  account_type  ENUM('asset','liability','equity','income','cost_of_sales','expense') NOT NULL,
+  normal_side   ENUM('debit','credit') NOT NULL,
+  parent_id     INT UNSIGNED NULL,
+  is_postable   BOOLEAN      NOT NULL DEFAULT TRUE COMMENT 'FALSE = heading only',
+  needs_branch  BOOLEAN      NOT NULL DEFAULT TRUE,
+  active        BOOLEAN      NOT NULL DEFAULT TRUE,
+  row_version   BIGINT UNSIGNED NOT NULL DEFAULT 0,
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_account_code (code),
+  CONSTRAINT fk_acc_parent FOREIGN KEY (parent_id) REFERENCES acc_account (id)
+) ENGINE=InnoDB;
+
+CREATE TABLE acc_period (
+  id          INT UNSIGNED NOT NULL AUTO_INCREMENT,
+  company_id  INT UNSIGNED NOT NULL,
+  period_start DATE        NOT NULL,
+  period_end  DATE         NOT NULL,
+  status      ENUM('open','soft_closed','closed') NOT NULL DEFAULT 'open',
+  closed_by   INT UNSIGNED NULL,
+  closed_at   DATETIME(3)  NULL,
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_acc_period (company_id, period_start),
+  CONSTRAINT fk_accp_company FOREIGN KEY (company_id) REFERENCES org_company (id),
+  CONSTRAINT fk_accp_user    FOREIGN KEY (closed_by)  REFERENCES sec_user (id)
+) ENGINE=InnoDB;
+
+-- Journal entries. Most are created automatically by posting rules from
+-- source documents (invoices, bills, payroll, transfers ...). Posted
+-- entries are never edited; a mistake is fixed by a reversing entry.
+CREATE TABLE acc_journal (
+  id            UUID          NOT NULL,
+  company_id    INT UNSIGNED  NOT NULL,
+  period_id     INT UNSIGNED  NOT NULL,
+  journal_no    VARCHAR(20)   NOT NULL,
+  book          ENUM('sales','purchases','cash_receipts','cash_disbursements','general') NOT NULL COMMENT 'BIR books of accounts',
+  entry_date    DATE          NOT NULL,
+  source_type   VARCHAR(40)   NULL COMMENT 'pos_invoice, ap_bill, ap_payment, pay_period, inv_transfer ...',
+  source_id     VARCHAR(36)   NULL,
+  memo          VARCHAR(255)  NULL,
+  status        ENUM('draft','posted','reversed') NOT NULL DEFAULT 'draft',
+  reverses_journal_id UUID    NULL,
+  total_debit   DECIMAL(14,2) NOT NULL DEFAULT 0.00 COMMENT 'Kept by the server; must equal total_credit',
+  total_credit  DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+  created_by    INT UNSIGNED  NULL COMMENT 'NULL = automatic posting',
+  posted_at     DATETIME(3)   NULL,
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_journal_no (company_id, journal_no),
+  UNIQUE KEY uq_journal_source (source_type, source_id, reverses_journal_id),
+  KEY ix_journal_date (company_id, entry_date),
+  CONSTRAINT fk_jnl_company FOREIGN KEY (company_id)          REFERENCES org_company (id),
+  CONSTRAINT fk_jnl_period  FOREIGN KEY (period_id)           REFERENCES acc_period (id),
+  CONSTRAINT fk_jnl_reverse FOREIGN KEY (reverses_journal_id) REFERENCES acc_journal (id),
+  CONSTRAINT fk_jnl_user    FOREIGN KEY (created_by)          REFERENCES sec_user (id),
+  CONSTRAINT ck_jnl_balanced CHECK (status <> 'posted' OR total_debit = total_credit)
+) ENGINE=InnoDB;
+
+CREATE TABLE acc_journal_line (
+  id            UUID          NOT NULL,
+  journal_id    UUID          NOT NULL,
+  line_no       SMALLINT UNSIGNED NOT NULL,
+  account_id    INT UNSIGNED  NOT NULL,
+  branch_id     INT UNSIGNED  NULL,
+  debit         DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+  credit        DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+  supplier_id   INT UNSIGNED  NULL,
+  employee_id   INT UNSIGNED  NULL,
+  customer_id   UUID          NULL,
+  memo          VARCHAR(200)  NULL,
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_jline (journal_id, line_no),
+  KEY ix_jline_account (account_id, branch_id),
+  CONSTRAINT fk_jl_journal  FOREIGN KEY (journal_id)  REFERENCES acc_journal (id),
+  CONSTRAINT fk_jl_account  FOREIGN KEY (account_id)  REFERENCES acc_account (id),
+  CONSTRAINT fk_jl_branch   FOREIGN KEY (branch_id)   REFERENCES org_branch (id),
+  CONSTRAINT fk_jl_supplier FOREIGN KEY (supplier_id) REFERENCES pur_supplier (id),
+  CONSTRAINT fk_jl_employee FOREIGN KEY (employee_id) REFERENCES hr_employee (id),
+  CONSTRAINT fk_jl_customer FOREIGN KEY (customer_id) REFERENCES crm_customer (id),
+  CONSTRAINT ck_jl_side     CHECK (debit >= 0 AND credit >= 0 AND (debit = 0) <> (credit = 0))
+) ENGINE=InnoDB;
+
+-- Posting rules: which accounts each business event hits. Changing an
+-- account mapping is a data change, not a code change.
+CREATE TABLE acc_posting_rule (
+  id            INT UNSIGNED NOT NULL AUTO_INCREMENT,
+  event_code    VARCHAR(40)  NOT NULL COMMENT 'pos.invoice, pos.deposit_received, ap.bill, ap.payment, inv.waste, pay.payroll ...',
+  amount_key    VARCHAR(40)  NOT NULL COMMENT 'Which amount of the event: room_sales, food_sales, vat_output, cash, food_cost ...',
+  side          ENUM('debit','credit') NOT NULL,
+  account_id    INT UNSIGNED NOT NULL,
+  branch_id     INT UNSIGNED NULL COMMENT 'NULL = all branches; a branch row overrides',
+  effective_from DATE        NOT NULL DEFAULT '2000-01-01',
+  active        BOOLEAN      NOT NULL DEFAULT TRUE,
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_posting_rule (event_code, amount_key, side, branch_id, effective_from),
+  CONSTRAINT fk_pr_account FOREIGN KEY (account_id) REFERENCES acc_account (id),
+  CONSTRAINT fk_pr_branch  FOREIGN KEY (branch_id)  REFERENCES org_branch (id)
+) ENGINE=InnoDB;
+
+-- Now that the chart of accounts exists, link the accounts used elsewhere.
+ALTER TABLE pay_component       ADD CONSTRAINT fk_paycomp_gl FOREIGN KEY (gl_account_id) REFERENCES acc_account (id);
+ALTER TABLE fin_bank_account    ADD CONSTRAINT fk_bank_gl    FOREIGN KEY (gl_account_id) REFERENCES acc_account (id);
+ALTER TABLE fin_petty_cash_fund ADD CONSTRAINT fk_pcf_gl     FOREIGN KEY (gl_account_id) REFERENCES acc_account (id);
+ALTER TABLE ap_bill_line        ADD CONSTRAINT fk_bl_gl      FOREIGN KEY (gl_account_id) REFERENCES acc_account (id);
+ALTER TABLE fin_petty_cash_voucher ADD CONSTRAINT fk_pcv_gl  FOREIGN KEY (gl_account_id) REFERENCES acc_account (id);
+
+-- ---------------- Seed data (verify with your accountant before use) ----------------
+INSERT INTO pay_premium_rule (day_type,is_overtime,multiplier) VALUES
+  ('regular',0,1.0000),
+  ('regular',1,1.2500),
+  ('rest_day',0,1.3000),
+  ('rest_day',1,1.6900),
+  ('special_holiday',0,1.3000),
+  ('special_holiday',1,1.6900),
+  ('special_holiday_rest_day',0,1.5000),
+  ('special_holiday_rest_day',1,1.9500),
+  ('regular_holiday',0,2.0000),
+  ('regular_holiday',1,2.6000),
+  ('regular_holiday_rest_day',0,2.6000),
+  ('regular_holiday_rest_day',1,3.3800),
+  ('double_holiday',0,3.0000),
+  ('double_holiday',1,3.9000),
+  ('double_holiday_rest_day',0,3.9000),
+  ('double_holiday_rest_day',1,5.0700);
+INSERT INTO pay_contrib_table (id,agency,effective_from,reference) VALUES (1,'sss','2025-01-01','SSS Circular 2024-006 (15%, MSC 5,000-35,000)'),(2,'philhealth','2024-01-01','RA 11223 / PhilHealth: 5%, floor 10,000, ceiling 100,000'),(3,'pagibig','2024-02-01','HDMF Circular 460: max fund salary 10,000');
+INSERT INTO pay_contrib_bracket (table_id,salary_from,salary_to,base_amount,base_cap,ee_rate_pct,er_rate_pct,ee_fixed,er_fixed,ec_amount,mpf_base) VALUES
+  (1,0.00,5249.99,5000.00,NULL,5.000,10.000,NULL,NULL,10.00,0.00),
+  (1,5250.00,5749.99,5500.00,NULL,5.000,10.000,NULL,NULL,10.00,0.00),
+  (1,5750.00,6249.99,6000.00,NULL,5.000,10.000,NULL,NULL,10.00,0.00),
+  (1,6250.00,6749.99,6500.00,NULL,5.000,10.000,NULL,NULL,10.00,0.00),
+  (1,6750.00,7249.99,7000.00,NULL,5.000,10.000,NULL,NULL,10.00,0.00),
+  (1,7250.00,7749.99,7500.00,NULL,5.000,10.000,NULL,NULL,10.00,0.00),
+  (1,7750.00,8249.99,8000.00,NULL,5.000,10.000,NULL,NULL,10.00,0.00),
+  (1,8250.00,8749.99,8500.00,NULL,5.000,10.000,NULL,NULL,10.00,0.00),
+  (1,8750.00,9249.99,9000.00,NULL,5.000,10.000,NULL,NULL,10.00,0.00),
+  (1,9250.00,9749.99,9500.00,NULL,5.000,10.000,NULL,NULL,10.00,0.00),
+  (1,9750.00,10249.99,10000.00,NULL,5.000,10.000,NULL,NULL,10.00,0.00),
+  (1,10250.00,10749.99,10500.00,NULL,5.000,10.000,NULL,NULL,10.00,0.00),
+  (1,10750.00,11249.99,11000.00,NULL,5.000,10.000,NULL,NULL,10.00,0.00),
+  (1,11250.00,11749.99,11500.00,NULL,5.000,10.000,NULL,NULL,10.00,0.00),
+  (1,11750.00,12249.99,12000.00,NULL,5.000,10.000,NULL,NULL,10.00,0.00),
+  (1,12250.00,12749.99,12500.00,NULL,5.000,10.000,NULL,NULL,10.00,0.00),
+  (1,12750.00,13249.99,13000.00,NULL,5.000,10.000,NULL,NULL,10.00,0.00),
+  (1,13250.00,13749.99,13500.00,NULL,5.000,10.000,NULL,NULL,10.00,0.00),
+  (1,13750.00,14249.99,14000.00,NULL,5.000,10.000,NULL,NULL,10.00,0.00),
+  (1,14250.00,14749.99,14500.00,NULL,5.000,10.000,NULL,NULL,10.00,0.00),
+  (1,14750.00,15249.99,15000.00,NULL,5.000,10.000,NULL,NULL,30.00,0.00),
+  (1,15250.00,15749.99,15500.00,NULL,5.000,10.000,NULL,NULL,30.00,0.00),
+  (1,15750.00,16249.99,16000.00,NULL,5.000,10.000,NULL,NULL,30.00,0.00),
+  (1,16250.00,16749.99,16500.00,NULL,5.000,10.000,NULL,NULL,30.00,0.00),
+  (1,16750.00,17249.99,17000.00,NULL,5.000,10.000,NULL,NULL,30.00,0.00),
+  (1,17250.00,17749.99,17500.00,NULL,5.000,10.000,NULL,NULL,30.00,0.00),
+  (1,17750.00,18249.99,18000.00,NULL,5.000,10.000,NULL,NULL,30.00,0.00),
+  (1,18250.00,18749.99,18500.00,NULL,5.000,10.000,NULL,NULL,30.00,0.00),
+  (1,18750.00,19249.99,19000.00,NULL,5.000,10.000,NULL,NULL,30.00,0.00),
+  (1,19250.00,19749.99,19500.00,NULL,5.000,10.000,NULL,NULL,30.00,0.00),
+  (1,19750.00,20249.99,20000.00,NULL,5.000,10.000,NULL,NULL,30.00,0.00),
+  (1,20250.00,20749.99,20500.00,NULL,5.000,10.000,NULL,NULL,30.00,500.00),
+  (1,20750.00,21249.99,21000.00,NULL,5.000,10.000,NULL,NULL,30.00,1000.00),
+  (1,21250.00,21749.99,21500.00,NULL,5.000,10.000,NULL,NULL,30.00,1500.00),
+  (1,21750.00,22249.99,22000.00,NULL,5.000,10.000,NULL,NULL,30.00,2000.00),
+  (1,22250.00,22749.99,22500.00,NULL,5.000,10.000,NULL,NULL,30.00,2500.00),
+  (1,22750.00,23249.99,23000.00,NULL,5.000,10.000,NULL,NULL,30.00,3000.00),
+  (1,23250.00,23749.99,23500.00,NULL,5.000,10.000,NULL,NULL,30.00,3500.00),
+  (1,23750.00,24249.99,24000.00,NULL,5.000,10.000,NULL,NULL,30.00,4000.00),
+  (1,24250.00,24749.99,24500.00,NULL,5.000,10.000,NULL,NULL,30.00,4500.00),
+  (1,24750.00,25249.99,25000.00,NULL,5.000,10.000,NULL,NULL,30.00,5000.00),
+  (1,25250.00,25749.99,25500.00,NULL,5.000,10.000,NULL,NULL,30.00,5500.00),
+  (1,25750.00,26249.99,26000.00,NULL,5.000,10.000,NULL,NULL,30.00,6000.00),
+  (1,26250.00,26749.99,26500.00,NULL,5.000,10.000,NULL,NULL,30.00,6500.00),
+  (1,26750.00,27249.99,27000.00,NULL,5.000,10.000,NULL,NULL,30.00,7000.00),
+  (1,27250.00,27749.99,27500.00,NULL,5.000,10.000,NULL,NULL,30.00,7500.00),
+  (1,27750.00,28249.99,28000.00,NULL,5.000,10.000,NULL,NULL,30.00,8000.00),
+  (1,28250.00,28749.99,28500.00,NULL,5.000,10.000,NULL,NULL,30.00,8500.00),
+  (1,28750.00,29249.99,29000.00,NULL,5.000,10.000,NULL,NULL,30.00,9000.00),
+  (1,29250.00,29749.99,29500.00,NULL,5.000,10.000,NULL,NULL,30.00,9500.00),
+  (1,29750.00,30249.99,30000.00,NULL,5.000,10.000,NULL,NULL,30.00,10000.00),
+  (1,30250.00,30749.99,30500.00,NULL,5.000,10.000,NULL,NULL,30.00,10500.00),
+  (1,30750.00,31249.99,31000.00,NULL,5.000,10.000,NULL,NULL,30.00,11000.00),
+  (1,31250.00,31749.99,31500.00,NULL,5.000,10.000,NULL,NULL,30.00,11500.00),
+  (1,31750.00,32249.99,32000.00,NULL,5.000,10.000,NULL,NULL,30.00,12000.00),
+  (1,32250.00,32749.99,32500.00,NULL,5.000,10.000,NULL,NULL,30.00,12500.00),
+  (1,32750.00,33249.99,33000.00,NULL,5.000,10.000,NULL,NULL,30.00,13000.00),
+  (1,33250.00,33749.99,33500.00,NULL,5.000,10.000,NULL,NULL,30.00,13500.00),
+  (1,33750.00,34249.99,34000.00,NULL,5.000,10.000,NULL,NULL,30.00,14000.00),
+  (1,34250.00,34749.99,34500.00,NULL,5.000,10.000,NULL,NULL,30.00,14500.00),
+  (1,34750.00,NULL,35000.00,NULL,5.000,10.000,NULL,NULL,30.00,15000.00);
+INSERT INTO pay_contrib_bracket (table_id,salary_from,salary_to,base_amount,base_cap,ee_rate_pct,er_rate_pct,ee_fixed,er_fixed) VALUES
+  (2,0.00,10000.00,10000.00,NULL,2.500,2.500,NULL,NULL),
+  (2,10000.01,99999.99,NULL,NULL,2.500,2.500,NULL,NULL),
+  (2,100000.00,NULL,100000.00,NULL,2.500,2.500,NULL,NULL),
+  (3,0.00,1500.00,NULL,10000.00,1.000,2.000,NULL,NULL),
+  (3,1500.01,NULL,NULL,10000.00,2.000,2.000,NULL,NULL);
+INSERT INTO pay_tax_table (id,frequency,effective_from,reference) VALUES (1,'monthly','2023-01-01','TRAIN (RA 10963) table effective 2023'),(2,'semi_monthly','2023-01-01','TRAIN (RA 10963) table effective 2023'),(3,'weekly','2023-01-01','TRAIN (RA 10963) table effective 2023'),(4,'daily','2023-01-01','TRAIN (RA 10963) table effective 2023');
+INSERT INTO pay_tax_bracket (table_id,over_amount,fixed_tax,rate_pct) VALUES
+  (1,0.00,0.00,0.00),
+  (1,20833.00,0.00,15.00),
+  (1,33333.00,1875.00,20.00),
+  (1,66667.00,8541.80,25.00),
+  (1,166667.00,33541.80,30.00),
+  (1,666667.00,183541.80,35.00),
+  (2,0.00,0.00,0.00),
+  (2,10417.00,0.00,15.00),
+  (2,16667.00,937.50,20.00),
+  (2,33333.00,4270.70,25.00),
+  (2,83333.00,16770.70,30.00),
+  (2,333333.00,91770.70,35.00),
+  (3,0.00,0.00,0.00),
+  (3,4808.00,0.00,15.00),
+  (3,7692.00,432.60,20.00),
+  (3,15385.00,1971.20,25.00),
+  (3,38462.00,7740.45,30.00),
+  (3,153846.00,42355.65,35.00),
+  (4,0.00,0.00,0.00),
+  (4,685.00,0.00,15.00),
+  (4,1096.00,61.65,20.00),
+  (4,2192.00,280.85,25.00),
+  (4,5479.00,1102.60,30.00),
+  (4,21918.00,6034.30,35.00);
+INSERT INTO pay_component (code,name,kind,taxable,counts_for_13th,is_de_minimis,is_statutory,sort_order) VALUES
+  ('BASIC','Basic pay','earning',1,1,0,0,10),
+  ('HOLIDAY','Holiday pay','earning',1,1,0,0,20),
+  ('OT','Overtime pay','earning',1,0,0,0,30),
+  ('ND','Night differential','earning',1,0,0,0,40),
+  ('RESTDAY','Rest day premium','earning',1,0,0,0,50),
+  ('SERVICE','Service charge share','earning',1,0,0,0,60),
+  ('RICE','Rice subsidy (de minimis)','earning',0,0,1,0,70),
+  ('ALLOW','Allowance','earning',1,0,0,0,80),
+  ('13TH','13th month pay','earning',0,0,0,1,90),
+  ('LATE','Late / undertime','deduction',1,1,0,0,110),
+  ('ABSENT','Absences','deduction',1,1,0,0,120),
+  ('SSS_EE','SSS contribution (employee)','deduction',0,0,0,1,200),
+  ('PHIC_EE','PhilHealth contribution (employee)','deduction',0,0,0,1,210),
+  ('HDMF_EE','Pag-IBIG contribution (employee)','deduction',0,0,0,1,220),
+  ('WTAX','Withholding tax','deduction',0,0,0,1,230),
+  ('LOAN','Loan amortization','deduction',0,0,0,0,300),
+  ('SHORTAGE','Cash shortage','deduction',0,0,0,0,310),
+  ('SSS_ER','SSS contribution (employer)','employer_share',0,0,0,1,400),
+  ('SSS_EC','SSS EC (employer)','employer_share',0,0,0,1,410),
+  ('PHIC_ER','PhilHealth contribution (employer)','employer_share',0,0,0,1,420),
+  ('HDMF_ER','Pag-IBIG contribution (employer)','employer_share',0,0,0,1,430);
+INSERT INTO acc_account (code,name,account_type,normal_side,parent_id,is_postable,needs_branch) VALUES
+  ('1000','Assets','asset','debit',NULL,0,0),
+  ('1010','Cash on hand - branches','asset','debit',NULL,1,0),
+  ('1020','Petty cash fund','asset','debit',NULL,1,0),
+  ('1030','Cash in bank','asset','debit',NULL,1,0),
+  ('1040','Cash in transit / card and e-wallet clearing','asset','debit',NULL,1,0),
+  ('1100','Accounts receivable','asset','debit',NULL,1,0),
+  ('1200','Inventory - food and beverage','asset','debit',NULL,1,0),
+  ('1210','Inventory - supplies and spare parts','asset','debit',NULL,1,0),
+  ('1220','Inventory in transit','asset','debit',NULL,1,0),
+  ('1300','Input VAT','asset','debit',NULL,1,0),
+  ('1310','Creditable withholding tax','asset','debit',NULL,1,0),
+  ('1500','Property and equipment','asset','debit',NULL,1,0),
+  ('1590','Accumulated depreciation','asset','credit',NULL,1,0),
+  ('2000','Liabilities','liability','credit',NULL,0,0),
+  ('2010','Accounts payable - trade','liability','credit',NULL,1,0),
+  ('2020','Customer deposits','liability','credit',NULL,1,0),
+  ('2030','Output VAT','liability','credit',NULL,1,0),
+  ('2040','Withholding tax payable - compensation','liability','credit',NULL,1,0),
+  ('2045','Withholding tax payable - expanded','liability','credit',NULL,1,0),
+  ('2050','SSS payable','liability','credit',NULL,1,0),
+  ('2055','PhilHealth payable','liability','credit',NULL,1,0),
+  ('2060','Pag-IBIG payable','liability','credit',NULL,1,0),
+  ('2070','Salaries payable','liability','credit',NULL,1,0),
+  ('2080','Service charge payable to employees','liability','credit',NULL,1,0),
+  ('2090','Accrued expenses','liability','credit',NULL,1,0),
+  ('3000','Equity','equity','credit',NULL,0,0),
+  ('3010','Owner capital','equity','credit',NULL,1,0),
+  ('3020','Retained earnings','equity','credit',NULL,1,0),
+  ('4000','Revenue','income','credit',NULL,0,1),
+  ('4010','Room sales','income','credit',NULL,1,1),
+  ('4020','Food sales','income','credit',NULL,1,1),
+  ('4030','Beverage sales','income','credit',NULL,1,1),
+  ('4040','Liquor sales','income','credit',NULL,1,1),
+  ('4050','Unconsumed minimum charge','income','credit',NULL,1,1),
+  ('4060','Forfeited deposits','income','credit',NULL,1,1),
+  ('4090','Sales discounts','income','debit',NULL,1,1),
+  ('5000','Cost of sales','cost_of_sales','debit',NULL,0,1),
+  ('5010','Food cost','cost_of_sales','debit',NULL,1,1),
+  ('5020','Beverage cost','cost_of_sales','debit',NULL,1,1),
+  ('5030','Liquor cost','cost_of_sales','debit',NULL,1,1),
+  ('5040','Waste and spoilage','cost_of_sales','debit',NULL,1,1),
+  ('5050','Inventory count variance','cost_of_sales','debit',NULL,1,1),
+  ('6000','Operating expenses','expense','debit',NULL,0,1),
+  ('6010','Salaries and wages','expense','debit',NULL,1,1),
+  ('6020','Employer contributions (SSS, PhilHealth, Pag-IBIG)','expense','debit',NULL,1,1),
+  ('6030','13th month pay','expense','debit',NULL,1,1),
+  ('6040','Rent','expense','debit',NULL,1,1),
+  ('6050','Electricity','expense','debit',NULL,1,1),
+  ('6060','Water','expense','debit',NULL,1,1),
+  ('6070','Internet and telephone','expense','debit',NULL,1,1),
+  ('6080','Repairs and maintenance','expense','debit',NULL,1,1),
+  ('6090','Supplies','expense','debit',NULL,1,1),
+  ('6100','Music licensing and song updates','expense','debit',NULL,1,1),
+  ('6110','Depreciation','expense','debit',NULL,1,1),
+  ('6120','Bank and card fees','expense','debit',NULL,1,1),
+  ('6130','Cash over / short','expense','debit',NULL,1,1),
+  ('6190','Miscellaneous expense','expense','debit',NULL,1,1);
+UPDATE acc_account c JOIN acc_account p ON p.code = CONCAT(LEFT(c.code,1),'000') SET c.parent_id = p.id WHERE c.code <> p.code;
 
 SET FOREIGN_KEY_CHECKS = 1;
