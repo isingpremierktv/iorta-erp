@@ -8,3 +8,5 @@ dist/
 *.accdb
 *.bak
 /dumps/
+.pytest_cache/
+.venv/
