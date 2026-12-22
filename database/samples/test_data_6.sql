@@ -1,0 +1,11 @@
+USE iorta;
+INSERT INTO hr_position(name,department,can_handle_cash) VALUES ('Cashier','front',1);
+INSERT INTO hr_employee(employee_no,last_name,first_name,home_branch_id,position_id) VALUES ('E-0001','Santos','Ana',1,1);
+UPDATE sec_user SET employee_id=1 WHERE id=1;
+INSERT INTO att_device(branch_id,device_type,brand_model,serial_no) VALUES (1,'adms_terminal','ZKTeco (sample)','SN-TEST-1'),(1,'tablet_fallback','Tablet',NULL);
+INSERT INTO sch_shift_template(code,name,start_time,end_time) VALUES ('N','Night 6PM-3AM','18:00','03:00');
+INSERT INTO sch_roster(id,employee_id,branch_id,work_date,shift_template_id,start_at,end_at,position_id,status) VALUES (UUID(),1,1,'2026-12-22',1,'2026-12-22 18:00','2026-12-23 03:00',1,'published');
+SET @p=UUID();
+INSERT INTO att_punch(id,employee_id,branch_id,device_id,punch_at,punch_type,method,match_score) VALUES (@p,1,1,1,'2026-12-22 17:52','in','face',92);
+INSERT INTO sec_login_session(id,user_id,terminal_id,branch_id,punch_id,login_method,started_at,last_seen_at) VALUES (UUID(),1,1,1,@p,'password',NOW(),NOW());
+SELECT e.first_name,p.punch_at,p.method,s.login_method,s.ended_at FROM sec_login_session s JOIN att_punch p ON p.id=s.punch_id JOIN hr_employee e ON e.id=p.employee_id;

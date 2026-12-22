@@ -11,3 +11,5 @@
 - Every foreign key is declared. CHECK constraints guard rules that must never be broken.
 - Times are stored in Philippine time from the server clock, never from a tablet or PC clock.
 - Report summary tables (`rpt_`) are rebuilt from the detail tables; never edit them by hand.
+- Login sessions: one open session per user (enforced by a unique index); the server program allows a login only after a valid punch-in at that branch today.
+- Biometric templates are encrypted; raw fingerprint images are never stored.

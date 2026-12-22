@@ -1,5 +1,5 @@
 -- =====================================================================
--- iOrta ERP  -  database schema, draft 5
+-- iOrta ERP  -  database schema, draft 6
 -- Scope: Phase 0 (foundation) and Phase 1 (branch POS, rooms and rates,
 --        kitchen and F&B inventory, central purchasing, transfers,
 --        purchase forecasting, sync and audit)
@@ -10,6 +10,8 @@
 --                  returns to supplier
 -- v5 (2026-12-22): Job Orders and Assets (asset register, job orders,
 --                  preventive maintenance)
+-- v6 (2026-12-22): attendance (DTR), biometrics, scheduling, leave,
+--                  overtime, login sessions gated by punch-in
 -- Target: MariaDB 10.11 or newer
 --
 -- Conventions
@@ -2067,5 +2069,305 @@ INSERT INTO jo_priority (code, name, respond_within_min, fix_within_min) VALUES
   ('P2','High (affects guests)',            120, 1440),
   ('P3','Normal',                           480, 4320),
   ('P4','Low (cosmetic, can wait)',        1440, 10080);
+
+-- =====================================================================
+-- v6: Attendance (DTR), biometrics, scheduling
+-- =====================================================================
+
+-- Positions are needed for scheduling (how many cashiers, waiters ...).
+CREATE TABLE hr_position (
+  id           INT UNSIGNED NOT NULL AUTO_INCREMENT,
+  name         VARCHAR(60)  NOT NULL COMMENT 'Cashier, Waiter, Cook, Attendant, Technician ...',
+  department   ENUM('front','kitchen','bar','service','maintenance','admin') NOT NULL,
+  can_handle_cash BOOLEAN   NOT NULL DEFAULT FALSE,
+  active       BOOLEAN      NOT NULL DEFAULT TRUE,
+  row_version  BIGINT UNSIGNED NOT NULL DEFAULT 0,
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_position_name (name)
+) ENGINE=InnoDB;
+
+ALTER TABLE hr_employee
+  ADD COLUMN position_id INT UNSIGNED NULL AFTER home_branch_id,
+  ADD COLUMN attendance_pin_hash VARCHAR(255) NULL COMMENT 'For the photo + PIN fallback punch' AFTER position_id,
+  ADD CONSTRAINT fk_employee_position FOREIGN KEY (position_id) REFERENCES hr_position (id);
+
+-- Branches an employee may work at (home branch plus relievers).
+CREATE TABLE hr_employee_branch (
+  employee_id  INT UNSIGNED NOT NULL,
+  branch_id    INT UNSIGNED NOT NULL,
+  valid_from   DATE         NOT NULL,
+  valid_to     DATE         NULL,
+  PRIMARY KEY (employee_id, branch_id, valid_from),
+  CONSTRAINT fk_eb_employee FOREIGN KEY (employee_id) REFERENCES hr_employee (id),
+  CONSTRAINT fk_eb_branch   FOREIGN KEY (branch_id)   REFERENCES org_branch (id)
+) ENGINE=InnoDB;
+
+-- Attendance devices: ADMS terminals (full setup), USB readers on the
+-- branch PC (compact setup), and tablets used for the photo + PIN fallback.
+CREATE TABLE att_device (
+  id             INT UNSIGNED NOT NULL AUTO_INCREMENT,
+  branch_id      INT UNSIGNED NOT NULL,
+  device_type    ENUM('adms_terminal','usb_fingerprint','tablet_fallback') NOT NULL,
+  brand_model    VARCHAR(60)  NULL COMMENT 'ZKTeco ..., DigitalPersona U.are.U 4500',
+  serial_no      VARCHAR(60)  NULL COMMENT 'ADMS terminals identify themselves by serial number',
+  terminal_id    INT UNSIGNED NULL COMMENT 'The PC or tablet it is attached to',
+  timezone       VARCHAR(40)  NOT NULL DEFAULT 'Asia/Manila',
+  last_seen_at   DATETIME(3)  NULL,
+  active         BOOLEAN      NOT NULL DEFAULT TRUE,
+  row_version    BIGINT UNSIGNED NOT NULL DEFAULT 0,
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_att_device_serial (serial_no),
+  CONSTRAINT fk_attdev_branch   FOREIGN KEY (branch_id)   REFERENCES org_branch (id),
+  CONSTRAINT fk_attdev_terminal FOREIGN KEY (terminal_id) REFERENCES pos_terminal (id)
+) ENGINE=InnoDB;
+
+-- Fingerprint or face templates. Encrypted by the server program; sent
+-- only to devices and branch servers of the employee's own branches.
+-- Raw fingerprint images are never stored.
+CREATE TABLE hr_biometric_template (
+  id               INT UNSIGNED NOT NULL AUTO_INCREMENT,
+  employee_id      INT UNSIGNED NOT NULL,
+  modality         ENUM('fingerprint','face') NOT NULL,
+  finger_index     TINYINT UNSIGNED NULL COMMENT '1 = right thumb ... 10 = left little',
+  template_format  ENUM('sourceafis','zkteco','dp_fmd','other') NOT NULL,
+  template_enc     VARBINARY(8192) NOT NULL COMMENT 'Encrypted template',
+  key_version      SMALLINT UNSIGNED NOT NULL DEFAULT 1,
+  quality          TINYINT UNSIGNED NULL COMMENT '0-100 at enrolment',
+  enrolled_at      DATETIME(3)  NOT NULL,
+  enrolled_by      INT UNSIGNED NOT NULL,
+  consent_signed_on DATE        NOT NULL COMMENT 'Data Privacy Act consent on file',
+  revoked_at       DATETIME(3)  NULL COMMENT 'Set when the employee leaves; template then deleted',
+  row_version      BIGINT UNSIGNED NOT NULL DEFAULT 0,
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_bio (employee_id, modality, finger_index, template_format),
+  CONSTRAINT fk_bio_employee FOREIGN KEY (employee_id) REFERENCES hr_employee (id),
+  CONSTRAINT fk_bio_user     FOREIGN KEY (enrolled_by) REFERENCES sec_user (id),
+  CONSTRAINT ck_bio_finger   CHECK (modality <> 'fingerprint' OR finger_index BETWEEN 1 AND 10)
+) ENGINE=InnoDB;
+
+-- Every raw punch, exactly as the device reported it. Never edited:
+-- corrections go to att_adjustment.
+CREATE TABLE att_punch (
+  id             UUID          NOT NULL,
+  employee_id    INT UNSIGNED  NOT NULL,
+  branch_id      INT UNSIGNED  NOT NULL,
+  device_id      INT UNSIGNED  NOT NULL,
+  punch_at       DATETIME      NOT NULL COMMENT 'Device time (terminal) or server time (USB, tablet)',
+  received_at    DATETIME(3)   NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  punch_type     ENUM('in','out','break_out','break_in','unknown') NOT NULL DEFAULT 'unknown',
+  method         ENUM('fingerprint','face','pin_photo') NOT NULL,
+  match_score    SMALLINT UNSIGNED NULL,
+  photo_path     VARCHAR(255)  NULL COMMENT 'Required for pin_photo punches',
+  status         ENUM('valid','duplicate','pending_approval','rejected') NOT NULL DEFAULT 'valid',
+  approved_by    INT UNSIGNED  NULL,
+  approved_at    DATETIME(3)   NULL,
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_punch (employee_id, device_id, punch_at),
+  KEY ix_punch_day (branch_id, punch_at),
+  CONSTRAINT fk_punch_employee FOREIGN KEY (employee_id) REFERENCES hr_employee (id),
+  CONSTRAINT fk_punch_branch   FOREIGN KEY (branch_id)   REFERENCES org_branch (id),
+  CONSTRAINT fk_punch_device   FOREIGN KEY (device_id)   REFERENCES att_device (id),
+  CONSTRAINT fk_punch_approver FOREIGN KEY (approved_by) REFERENCES sec_user (id),
+  CONSTRAINT ck_punch_photo    CHECK (method <> 'pin_photo' OR photo_path IS NOT NULL),
+  CONSTRAINT ck_punch_fallback CHECK (method <> 'pin_photo' OR status <> 'valid' OR approved_by IS NOT NULL)
+) ENGINE=InnoDB;
+
+-- Shift templates (replaces p_shift_detail), e.g. "Night 6PM-3AM".
+CREATE TABLE sch_shift_template (
+  id               INT UNSIGNED  NOT NULL AUTO_INCREMENT,
+  code             VARCHAR(10)   NOT NULL,
+  name             VARCHAR(60)   NOT NULL,
+  start_time       TIME          NOT NULL,
+  end_time         TIME          NOT NULL COMMENT 'Earlier than start = ends the next day',
+  paid_break_min   SMALLINT UNSIGNED NOT NULL DEFAULT 0,
+  unpaid_break_min SMALLINT UNSIGNED NOT NULL DEFAULT 60,
+  late_grace_min   TINYINT UNSIGNED NOT NULL DEFAULT 0,
+  active           BOOLEAN       NOT NULL DEFAULT TRUE,
+  row_version      BIGINT UNSIGNED NOT NULL DEFAULT 0,
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_shift_code (code)
+) ENGINE=InnoDB;
+
+-- Staffing need per branch, position and hour, from the demand forecast
+-- (how many waiters are needed Friday 9 PM). Planners schedule against it.
+CREATE TABLE sch_staffing_need (
+  branch_id     INT UNSIGNED  NOT NULL,
+  work_date     DATE          NOT NULL,
+  hour_of_day   TINYINT UNSIGNED NOT NULL,
+  position_id   INT UNSIGNED  NOT NULL,
+  forecast_rooms DECIMAL(6,2) NULL COMMENT 'Expected occupied rooms',
+  staff_needed  DECIMAL(5,2)  NOT NULL,
+  source        ENUM('forecast','manual') NOT NULL DEFAULT 'forecast',
+  PRIMARY KEY (branch_id, work_date, hour_of_day, position_id),
+  CONSTRAINT fk_sn_branch   FOREIGN KEY (branch_id)   REFERENCES org_branch (id),
+  CONSTRAINT fk_sn_position FOREIGN KEY (position_id) REFERENCES hr_position (id)
+) ENGINE=InnoDB;
+
+-- The published work schedule: one row per employee per shift.
+CREATE TABLE sch_roster (
+  id               UUID          NOT NULL,
+  employee_id      INT UNSIGNED  NOT NULL,
+  branch_id        INT UNSIGNED  NOT NULL,
+  work_date        DATE          NOT NULL COMMENT 'Business date the shift starts on',
+  shift_template_id INT UNSIGNED NULL,
+  start_at         DATETIME      NOT NULL,
+  end_at           DATETIME      NOT NULL,
+  position_id      INT UNSIGNED  NULL,
+  day_type         ENUM('work','rest_day','leave','holiday_off') NOT NULL DEFAULT 'work',
+  covers_for_employee_id INT UNSIGNED NULL COMMENT 'Reliever covering someone (old SubTimeIn/Out)',
+  status           ENUM('draft','published','cancelled') NOT NULL DEFAULT 'draft',
+  published_by     INT UNSIGNED  NULL,
+  published_at     DATETIME(3)   NULL,
+  row_version      BIGINT UNSIGNED NOT NULL DEFAULT 0,
+  PRIMARY KEY (id),
+  KEY ix_roster_emp (employee_id, work_date),
+  KEY ix_roster_branch (branch_id, work_date),
+  CONSTRAINT fk_ros_employee FOREIGN KEY (employee_id)            REFERENCES hr_employee (id),
+  CONSTRAINT fk_ros_branch   FOREIGN KEY (branch_id)              REFERENCES org_branch (id),
+  CONSTRAINT fk_ros_template FOREIGN KEY (shift_template_id)      REFERENCES sch_shift_template (id),
+  CONSTRAINT fk_ros_position FOREIGN KEY (position_id)            REFERENCES hr_position (id),
+  CONSTRAINT fk_ros_covers   FOREIGN KEY (covers_for_employee_id) REFERENCES hr_employee (id),
+  CONSTRAINT fk_ros_pub      FOREIGN KEY (published_by)           REFERENCES sec_user (id),
+  CONSTRAINT ck_ros_times    CHECK (end_at > start_at)
+) ENGINE=InnoDB;
+
+CREATE TABLE hr_leave_type (
+  id            INT UNSIGNED NOT NULL AUTO_INCREMENT,
+  code          VARCHAR(10)  NOT NULL COMMENT 'SIL, SL, VL, ML, PL, SPL, VAWC ...',
+  name          VARCHAR(60)  NOT NULL,
+  paid          BOOLEAN      NOT NULL DEFAULT TRUE,
+  annual_days   DECIMAL(5,2) NULL,
+  statutory     BOOLEAN      NOT NULL DEFAULT FALSE,
+  active        BOOLEAN      NOT NULL DEFAULT TRUE,
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_leave_code (code)
+) ENGINE=InnoDB;
+
+CREATE TABLE hr_leave_request (
+  id            UUID          NOT NULL,
+  employee_id   INT UNSIGNED  NOT NULL,
+  leave_type_id INT UNSIGNED  NOT NULL,
+  date_from     DATE          NOT NULL,
+  date_to       DATE          NOT NULL,
+  days          DECIMAL(5,2)  NOT NULL,
+  reason        VARCHAR(255)  NULL,
+  status        ENUM('requested','approved','rejected','cancelled') NOT NULL DEFAULT 'requested',
+  requested_at  DATETIME(3)   NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  decided_by    INT UNSIGNED  NULL,
+  decided_at    DATETIME(3)   NULL,
+  PRIMARY KEY (id),
+  KEY ix_leave_emp (employee_id, date_from),
+  CONSTRAINT fk_lr_employee FOREIGN KEY (employee_id)   REFERENCES hr_employee (id),
+  CONSTRAINT fk_lr_type     FOREIGN KEY (leave_type_id) REFERENCES hr_leave_type (id),
+  CONSTRAINT fk_lr_decider  FOREIGN KEY (decided_by)    REFERENCES sec_user (id),
+  CONSTRAINT ck_lr_dates    CHECK (date_to >= date_from AND days > 0)
+) ENGINE=InnoDB;
+
+-- Overtime must be approved before it is paid.
+CREATE TABLE att_overtime_request (
+  id            UUID          NOT NULL,
+  employee_id   INT UNSIGNED  NOT NULL,
+  branch_id     INT UNSIGNED  NOT NULL,
+  work_date     DATE          NOT NULL,
+  minutes       SMALLINT UNSIGNED NOT NULL,
+  reason        VARCHAR(255)  NOT NULL,
+  status        ENUM('requested','approved','rejected') NOT NULL DEFAULT 'requested',
+  requested_by  INT UNSIGNED  NOT NULL,
+  decided_by    INT UNSIGNED  NULL,
+  decided_at    DATETIME(3)   NULL,
+  PRIMARY KEY (id),
+  KEY ix_ot_emp (employee_id, work_date),
+  CONSTRAINT fk_ot_employee FOREIGN KEY (employee_id)  REFERENCES hr_employee (id),
+  CONSTRAINT fk_ot_branch   FOREIGN KEY (branch_id)    REFERENCES org_branch (id),
+  CONSTRAINT fk_ot_req      FOREIGN KEY (requested_by) REFERENCES sec_user (id),
+  CONSTRAINT fk_ot_decider  FOREIGN KEY (decided_by)   REFERENCES sec_user (id)
+) ENGINE=InnoDB;
+
+-- One computed row per employee per work date: what payroll reads.
+-- Rebuilt from punches, roster, leave, overtime and holidays until the
+-- payroll period is locked.
+CREATE TABLE att_day (
+  employee_id        INT UNSIGNED  NOT NULL,
+  work_date          DATE          NOT NULL,
+  branch_id          INT UNSIGNED  NOT NULL,
+  roster_id          UUID          NULL,
+  sched_in           DATETIME      NULL,
+  sched_out          DATETIME      NULL,
+  actual_in          DATETIME      NULL,
+  actual_out         DATETIME      NULL,
+  break_minutes      SMALLINT UNSIGNED NOT NULL DEFAULT 0,
+  day_type           ENUM('regular','rest_day','regular_holiday','special_holiday','double_holiday') NOT NULL DEFAULT 'regular',
+  status             ENUM('present','absent','on_leave','rest_day','incomplete','holiday_off') NOT NULL,
+  worked_minutes     SMALLINT UNSIGNED NOT NULL DEFAULT 0,
+  late_minutes       SMALLINT UNSIGNED NOT NULL DEFAULT 0,
+  undertime_minutes  SMALLINT UNSIGNED NOT NULL DEFAULT 0,
+  ot_minutes_approved SMALLINT UNSIGNED NOT NULL DEFAULT 0,
+  night_diff_minutes SMALLINT UNSIGNED NOT NULL DEFAULT 0 COMMENT 'Worked between 10 PM and 6 AM',
+  leave_request_id   UUID          NULL,
+  locked             BOOLEAN       NOT NULL DEFAULT FALSE COMMENT 'TRUE once the payroll period is closed',
+  computed_at        DATETIME(3)   NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  PRIMARY KEY (employee_id, work_date),
+  KEY ix_attday_branch (branch_id, work_date),
+  CONSTRAINT fk_ad_employee FOREIGN KEY (employee_id)      REFERENCES hr_employee (id),
+  CONSTRAINT fk_ad_branch   FOREIGN KEY (branch_id)        REFERENCES org_branch (id),
+  CONSTRAINT fk_ad_roster   FOREIGN KEY (roster_id)        REFERENCES sch_roster (id),
+  CONSTRAINT fk_ad_leave    FOREIGN KEY (leave_request_id) REFERENCES hr_leave_request (id)
+) ENGINE=InnoDB;
+
+-- Manual corrections (forgot to punch, device down). Replaces
+-- t_dtr_adjust_log; needs a reason and an approver.
+CREATE TABLE att_adjustment (
+  id             UUID          NOT NULL,
+  employee_id    INT UNSIGNED  NOT NULL,
+  work_date      DATE          NOT NULL,
+  field          ENUM('in','out','break_out','break_in') NOT NULL,
+  old_value      DATETIME      NULL,
+  new_value      DATETIME      NULL,
+  reason         VARCHAR(255)  NOT NULL,
+  requested_by   INT UNSIGNED  NOT NULL,
+  approved_by    INT UNSIGNED  NULL,
+  status         ENUM('requested','approved','rejected') NOT NULL DEFAULT 'requested',
+  created_at     DATETIME(3)   NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  PRIMARY KEY (id),
+  KEY ix_adj_emp (employee_id, work_date),
+  CONSTRAINT fk_adj_employee FOREIGN KEY (employee_id)  REFERENCES hr_employee (id),
+  CONSTRAINT fk_adj_req      FOREIGN KEY (requested_by) REFERENCES sec_user (id),
+  CONSTRAINT fk_adj_appr     FOREIGN KEY (approved_by)  REFERENCES sec_user (id),
+  CONSTRAINT ck_adj_self     CHECK (approved_by IS NULL OR approved_by <> requested_by)
+) ENGINE=InnoDB;
+
+-- POS and tablet login sessions. The server program allows a login only
+-- if the employee has a valid 'in' punch at that branch today and no
+-- later 'out' punch, and only one open session per user.
+CREATE TABLE sec_login_session (
+  id             UUID          NOT NULL,
+  user_id        INT UNSIGNED  NOT NULL,
+  terminal_id    INT UNSIGNED  NOT NULL,
+  branch_id      INT UNSIGNED  NOT NULL,
+  punch_id       UUID          NULL COMMENT 'The punch-in that allowed this login',
+  login_method   ENUM('password','pin','fingerprint') NOT NULL,
+  started_at     DATETIME(3)   NOT NULL,
+  last_seen_at   DATETIME(3)   NOT NULL,
+  ended_at       DATETIME(3)   NULL,
+  end_reason     ENUM('logout','idle_lock','punch_out','forced_by_manager','new_login_elsewhere','expired') NULL,
+  photo_path     VARCHAR(255)  NULL,
+  open_user_id   INT UNSIGNED  AS (IF(ended_at IS NULL, user_id, NULL)) STORED COMMENT 'Unique index => one open session per user',
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_one_open_session (open_user_id),
+  KEY ix_login_user (user_id, started_at),
+  CONSTRAINT fk_ls_user     FOREIGN KEY (user_id)     REFERENCES sec_user (id),
+  CONSTRAINT fk_ls_terminal FOREIGN KEY (terminal_id) REFERENCES pos_terminal (id),
+  CONSTRAINT fk_ls_branch   FOREIGN KEY (branch_id)   REFERENCES org_branch (id),
+  CONSTRAINT fk_ls_punch    FOREIGN KEY (punch_id)    REFERENCES att_punch (id),
+  CONSTRAINT ck_ls_end      CHECK (ended_at IS NULL OR end_reason IS NOT NULL)
+) ENGINE=InnoDB;
+
+INSERT INTO hr_leave_type (code, name, paid, annual_days, statutory) VALUES
+  ('SIL','Service incentive leave',1,5,1),
+  ('ML','Maternity leave',1,105,1),
+  ('PL','Paternity leave',1,7,1),
+  ('SPL','Solo parent leave',1,7,1),
+  ('VAWC','VAWC leave',1,10,1),
+  ('LWOP','Leave without pay',0,NULL,0);
 
 SET FOREIGN_KEY_CHECKS = 1;
