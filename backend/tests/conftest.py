@@ -63,7 +63,10 @@ def world(database):
 
     db = SessionLocal()
     db.execute(text("SET FOREIGN_KEY_CHECKS=0"))
-    for t in ("sec_login_session", "att_punch", "att_device", "sec_user_role", "sec_user",
+    for t in ("room_session_charge", "pos_deposit_move", "pos_payment", "pos_deposit", "room_reservation_event",
+              "room_reservation", "pos_order_line", "pos_order", "room_status", "room_session", "pos_shift",
+              "rate_rule", "rate_plan_branch", "rate_plan", "room", "room_type", "cat_item", "cat_category",
+              "sec_login_session", "att_punch", "att_device", "sec_user_role", "sec_user",
               "hr_employee", "pos_terminal", "org_branch", "org_company"):
         db.execute(text(f"DELETE FROM {t}"))
     db.execute(text("SET FOREIGN_KEY_CHECKS=1"))
