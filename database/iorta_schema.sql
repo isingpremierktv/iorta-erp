@@ -1,5 +1,5 @@
 -- =====================================================================
--- iOrta ERP  -  database schema, draft 9
+-- iOrta ERP  -  database schema, draft 10
 -- Scope: Phase 0 (foundation) and Phase 1 (branch POS, rooms and rates,
 --        kitchen and F&B inventory, central purchasing, transfers,
 --        purchase forecasting, sync and audit)
@@ -3265,5 +3265,159 @@ INSERT INTO acc_account (code, name, account_type, normal_side, is_postable, nee
 SELECT '6140', 'Employee meals', 'expense', 'debit', 1, 1, id FROM acc_account WHERE code = '6000';
 INSERT INTO acc_account (code, name, account_type, normal_side, is_postable, needs_branch, parent_id)
 SELECT '6150', 'Complimentary food and drinks', 'expense', 'debit', 1, 1, id FROM acc_account WHERE code = '6000';
+INSERT INTO acc_account (code, name, account_type, normal_side, is_postable, needs_branch, parent_id)
+SELECT '6160', 'Merchant and bank fees', 'expense', 'debit', 1, 1, id FROM acc_account WHERE code = '6000';
+
+
+-- =====================================================================
+-- v10: Reconciliation of cash bank deposits and merchant settlements
+-- =====================================================================
+-- Cash: every verified shift remittance adds its counted cash to the branch
+-- "cash for deposit" pool. On deposit days (setting recon.deposit_days, default
+-- Mon/Wed/Fri) a deposit batch sweeps the pool. Head office then matches the
+-- batch to the bank statement line. Electronic payments: each merchant report
+-- (GCash, card acquirer, QR, bank) is imported line by line and matched to
+-- pos_payment by reference number, amount and date. Unmatched items on either
+-- side are exceptions to investigate.
+
+CREATE TABLE rec_cash_deposit (
+  id               UUID          NOT NULL,
+  branch_id        INT UNSIGNED  NOT NULL,
+  bank_account_id  INT UNSIGNED  NOT NULL,
+  deposit_no       VARCHAR(30)   NOT NULL,
+  deposit_date     DATE          NOT NULL,
+  period_from      DATE          NOT NULL COMMENT 'First business date covered',
+  period_to        DATE          NOT NULL COMMENT 'Last business date covered',
+  expected_amount  DECIMAL(14,2) NOT NULL COMMENT 'Sum of verified counted cash for the covered shifts, less the floats kept',
+  deposited_amount DECIMAL(14,2) NOT NULL COMMENT 'Amount on the validated deposit slip',
+  slip_reference   VARCHAR(60)   NULL,
+  slip_photo_path  VARCHAR(255)  NULL,
+  deposited_by     INT UNSIGNED  NOT NULL,
+  status           ENUM('prepared','deposited','bank_confirmed','variance','cancelled') NOT NULL DEFAULT 'prepared',
+  bank_confirmed_amount DECIMAL(14,2) NULL COMMENT 'From the bank statement',
+  bank_confirmed_date   DATE      NULL,
+  confirmed_by     INT UNSIGNED  NULL,
+  variance_note    VARCHAR(255)  NULL,
+  created_at       DATETIME(3)   NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_cdep_no (branch_id, deposit_no),
+  CONSTRAINT fk_cdep_branch FOREIGN KEY (branch_id)       REFERENCES org_branch (id),
+  CONSTRAINT fk_cdep_bank   FOREIGN KEY (bank_account_id) REFERENCES fin_bank_account (id),
+  CONSTRAINT fk_cdep_by     FOREIGN KEY (deposited_by)    REFERENCES sec_user (id),
+  CONSTRAINT fk_cdep_conf   FOREIGN KEY (confirmed_by)    REFERENCES sec_user (id),
+  CONSTRAINT ck_cdep_sod    CHECK (confirmed_by IS NULL OR confirmed_by <> deposited_by),
+  CONSTRAINT ck_cdep_period CHECK (period_to >= period_from)
+) ENGINE=InnoDB COMMENT='One bank deposit slip of cash collections';
+
+CREATE TABLE rec_cash_deposit_shift (
+  deposit_id   UUID          NOT NULL,
+  shift_id     UUID          NOT NULL,
+  cash_amount  DECIMAL(12,2) NOT NULL COMMENT 'Verified counted cash of the shift, less float',
+  PRIMARY KEY (deposit_id, shift_id),
+  UNIQUE KEY uq_cdep_shift (shift_id) COMMENT 'A shift''s cash can be deposited only once',
+  CONSTRAINT fk_cds_dep   FOREIGN KEY (deposit_id) REFERENCES rec_cash_deposit (id),
+  CONSTRAINT fk_cds_shift FOREIGN KEY (shift_id)   REFERENCES pos_shift (id)
+) ENGINE=InnoDB;
+
+CREATE TABLE rec_settlement_source (
+  id               INT UNSIGNED NOT NULL AUTO_INCREMENT,
+  name             VARCHAR(60)  NOT NULL COMMENT 'e.g. GCash merchant, BDO card acquiring',
+  method_id        INT UNSIGNED NOT NULL COMMENT 'Which POS payment method it settles',
+  bank_account_id  INT UNSIGNED NULL COMMENT 'Where the net payout lands',
+  file_format      VARCHAR(30)  NOT NULL DEFAULT 'csv' COMMENT 'Import profile name',
+  column_map       JSON         NULL COMMENT 'Which CSV column is date, reference, gross, fee, net',
+  expected_fee_pct DECIMAL(6,3) NULL,
+  payout_lag_days  TINYINT UNSIGNED NOT NULL DEFAULT 1,
+  match_window_days TINYINT UNSIGNED NOT NULL DEFAULT 2,
+  active           BOOLEAN      NOT NULL DEFAULT TRUE,
+  PRIMARY KEY (id),
+  CONSTRAINT fk_ss_method FOREIGN KEY (method_id)       REFERENCES pos_payment_method (id),
+  CONSTRAINT fk_ss_bank   FOREIGN KEY (bank_account_id) REFERENCES fin_bank_account (id)
+) ENGINE=InnoDB;
+
+CREATE TABLE rec_settlement_import (
+  id            UUID          NOT NULL,
+  source_id     INT UNSIGNED  NOT NULL,
+  file_name     VARCHAR(160)  NOT NULL,
+  file_sha256   CHAR(64)      NOT NULL,
+  period_from   DATE          NOT NULL,
+  period_to     DATE          NOT NULL,
+  line_count    INT UNSIGNED  NOT NULL DEFAULT 0,
+  gross_total   DECIMAL(14,2) NOT NULL DEFAULT 0,
+  fee_total     DECIMAL(14,2) NOT NULL DEFAULT 0,
+  net_total     DECIMAL(14,2) NOT NULL DEFAULT 0,
+  imported_by   INT UNSIGNED  NOT NULL,
+  imported_at   DATETIME(3)   NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_simp_file (source_id, file_sha256) COMMENT 'The same file cannot be imported twice',
+  CONSTRAINT fk_simp_src  FOREIGN KEY (source_id)   REFERENCES rec_settlement_source (id),
+  CONSTRAINT fk_simp_user FOREIGN KEY (imported_by) REFERENCES sec_user (id)
+) ENGINE=InnoDB COMMENT='One merchant report file';
+
+CREATE TABLE rec_settlement_line (
+  id             UUID          NOT NULL,
+  import_id      UUID          NOT NULL,
+  txn_at         DATETIME      NOT NULL,
+  reference_no   VARCHAR(60)   NULL,
+  terminal_ref   VARCHAR(40)   NULL COMMENT 'Merchant terminal / store id, maps to a branch',
+  branch_id      INT UNSIGNED  NULL,
+  gross_amount   DECIMAL(12,2) NOT NULL,
+  fee_amount     DECIMAL(12,2) NOT NULL DEFAULT 0,
+  net_amount     DECIMAL(12,2) NOT NULL,
+  txn_type       ENUM('sale','refund','chargeback','adjustment') NOT NULL DEFAULT 'sale',
+  payment_id     UUID          NULL COMMENT 'Matched POS payment',
+  match_status   ENUM('unmatched','auto','manual','exception','written_off') NOT NULL DEFAULT 'unmatched',
+  match_note     VARCHAR(255)  NULL,
+  matched_by     INT UNSIGNED  NULL,
+  matched_at     DATETIME(3)   NULL,
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_sline_payment (payment_id) COMMENT 'A POS payment matches at most one merchant line',
+  KEY ix_sline_ref (reference_no),
+  KEY ix_sline_status (match_status),
+  CONSTRAINT fk_sline_imp    FOREIGN KEY (import_id)  REFERENCES rec_settlement_import (id),
+  CONSTRAINT fk_sline_branch FOREIGN KEY (branch_id)  REFERENCES org_branch (id),
+  CONSTRAINT fk_sline_pay    FOREIGN KEY (payment_id) REFERENCES pos_payment (id),
+  CONSTRAINT fk_sline_user   FOREIGN KEY (matched_by) REFERENCES sec_user (id),
+  CONSTRAINT ck_sline_match  CHECK (match_status IN ('unmatched','exception','written_off') OR payment_id IS NOT NULL)
+) ENGINE=InnoDB;
+
+CREATE TABLE rec_payout (
+  id               UUID          NOT NULL,
+  source_id        INT UNSIGNED  NOT NULL,
+  import_id        UUID          NULL,
+  payout_date      DATE          NOT NULL,
+  expected_net     DECIMAL(14,2) NOT NULL COMMENT 'Net of the merchant lines in this payout',
+  bank_amount      DECIMAL(14,2) NULL COMMENT 'What actually arrived, from the bank statement',
+  status           ENUM('expected','received','variance') NOT NULL DEFAULT 'expected',
+  confirmed_by     INT UNSIGNED  NULL,
+  PRIMARY KEY (id),
+  CONSTRAINT fk_pout_src  FOREIGN KEY (source_id)    REFERENCES rec_settlement_source (id),
+  CONSTRAINT fk_pout_imp  FOREIGN KEY (import_id)    REFERENCES rec_settlement_import (id),
+  CONSTRAINT fk_pout_user FOREIGN KEY (confirmed_by) REFERENCES sec_user (id)
+) ENGINE=InnoDB COMMENT='Merchant payout to the bank, checked against the statement';
+
+-- Unmatched POS electronic payments older than the source's match window: money the system
+-- says was collected but no merchant report shows.
+CREATE OR REPLACE VIEW v_rec_missing_in_merchant AS
+SELECT p.id AS payment_id, s.branch_id, s.business_date, m.code AS method_code, p.amount, p.reference_no, p.received_at
+  FROM pos_payment p
+  JOIN pos_shift s ON s.id = p.shift_id
+  JOIN pos_payment_method m ON m.id = p.method_id
+  JOIN rec_settlement_source src ON src.method_id = m.id AND src.active
+  LEFT JOIN rec_settlement_line l ON l.payment_id = p.id
+ WHERE p.status = 'valid' AND l.id IS NULL
+   AND m.method_type IN ('card','ewallet','qr','bank_transfer')
+   AND p.received_at < NOW() - INTERVAL src.match_window_days DAY;
+
+-- Daily cash position per branch: verified counted cash vs what has been deposited.
+CREATE OR REPLACE VIEW v_rec_cash_undeposited AS
+SELECT s.branch_id, s.business_date, s.id AS shift_id,
+       r.declared_amount - s.opening_float AS cash_to_deposit
+  FROM pos_shift s
+  JOIN pos_shift_remittance r ON r.shift_id = s.id
+  JOIN pos_payment_method m ON m.id = r.method_id AND m.method_type = 'cash'
+  LEFT JOIN rec_cash_deposit_shift d ON d.shift_id = s.id
+ WHERE s.status = 'closed' AND d.shift_id IS NULL;
+
 
 SET FOREIGN_KEY_CHECKS = 1;
