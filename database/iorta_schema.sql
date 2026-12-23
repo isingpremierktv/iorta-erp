@@ -1,5 +1,5 @@
 -- =====================================================================
--- iOrta ERP  -  database schema, draft 8
+-- iOrta ERP  -  database schema, draft 9
 -- Scope: Phase 0 (foundation) and Phase 1 (branch POS, rooms and rates,
 --        kitchen and F&B inventory, central purchasing, transfers,
 --        purchase forecasting, sync and audit)
@@ -16,6 +16,7 @@
 --                  tables, CDS (payables, checks, petty cash), accounting
 -- v8 (2026-12-23): payment channels (QR Ph added), shift remittance by
 --                  payment method
+-- v9 (2026-12-23): staff meals and complimentary orders (not sales)
 -- Target: MariaDB 10.11 or newer
 --
 -- Conventions
@@ -3203,5 +3204,66 @@ CREATE OR REPLACE VIEW v_shift_remittance AS
     LEFT JOIN pos_shift_remittance r ON r.shift_id = s.id AND r.method_id = m.id
    WHERE m.active = TRUE
    GROUP BY s.id, m.id;
+
+-- =====================================================================
+-- v9: Staff meals and complimentary orders (not counted as sales)
+-- =====================================================================
+ALTER TABLE pos_order
+  MODIFY COLUMN order_type ENUM('room','walk_in','take_out','staff_meal','complimentary') NOT NULL,
+  ADD COLUMN staff_employee_id INT UNSIGNED NULL AFTER customer_id,
+  ADD COLUMN settlement ENUM('sale','free_meal','salary_deduction','complimentary') NOT NULL DEFAULT 'sale' AFTER staff_employee_id,
+  ADD COLUMN comp_reason ENUM('owner','promo','service_recovery','vip','marketing','other') NULL AFTER settlement,
+  ADD COLUMN approved_by INT UNSIGNED NULL AFTER comp_reason,
+  ADD COLUMN cost_total DECIMAL(12,2) NOT NULL DEFAULT 0.00 COMMENT 'Recipe cost; the value used for staff meals and comps' AFTER approved_by,
+  ADD CONSTRAINT fk_order_staff    FOREIGN KEY (staff_employee_id) REFERENCES hr_employee (id),
+  ADD CONSTRAINT fk_order_approver FOREIGN KEY (approved_by)       REFERENCES sec_user (id),
+  ADD CONSTRAINT ck_order_staff    CHECK (order_type <> 'staff_meal' OR (staff_employee_id IS NOT NULL AND settlement IN ('free_meal','salary_deduction','sale'))),
+  ADD CONSTRAINT ck_order_comp     CHECK (order_type <> 'complimentary' OR (settlement = 'complimentary' AND comp_reason IS NOT NULL AND approved_by IS NOT NULL)),
+  ADD CONSTRAINT ck_order_nonsale  CHECK (order_type IN ('staff_meal','complimentary') OR settlement = 'sale');
+
+-- Limits for staff meals per branch and position.
+CREATE TABLE pos_staff_meal_policy (
+  id              INT UNSIGNED  NOT NULL AUTO_INCREMENT,
+  branch_id       INT UNSIGNED  NULL COMMENT 'NULL = all branches',
+  position_id     INT UNSIGNED  NULL COMMENT 'NULL = all positions',
+  free_meal_limit DECIMAL(10,2) NOT NULL DEFAULT 0.00 COMMENT 'Free meal value per shift, at cost',
+  staff_price_basis ENUM('cost','cost_plus','menu_discount') NOT NULL DEFAULT 'cost',
+  staff_price_pct DECIMAL(5,2)  NOT NULL DEFAULT 0 COMMENT 'Mark-up over cost, or discount off menu',
+  monthly_deduction_cap DECIMAL(10,2) NULL COMMENT 'Most that can go on one payslip',
+  approval_above  DECIMAL(10,2) NULL COMMENT 'Supervisor approval needed above this order value',
+  effective_from  DATE          NOT NULL,
+  PRIMARY KEY (id),
+  CONSTRAINT fk_smp_branch   FOREIGN KEY (branch_id)   REFERENCES org_branch (id),
+  CONSTRAINT fk_smp_position FOREIGN KEY (position_id) REFERENCES hr_position (id)
+) ENGINE=InnoDB;
+
+-- Which items staff may order (empty = all).
+CREATE TABLE pos_staff_meal_item (
+  policy_id  INT UNSIGNED NOT NULL,
+  item_id    INT UNSIGNED NOT NULL,
+  PRIMARY KEY (policy_id, item_id),
+  CONSTRAINT fk_smi_policy FOREIGN KEY (policy_id) REFERENCES pos_staff_meal_policy (id) ON DELETE CASCADE,
+  CONSTRAINT fk_smi_item   FOREIGN KEY (item_id)   REFERENCES cat_item (id)
+) ENGINE=InnoDB;
+
+-- Salary-deduction staff orders feed payroll through this link.
+CREATE TABLE pay_staff_purchase (
+  order_id      UUID          NOT NULL,
+  employee_id   INT UNSIGNED  NOT NULL,
+  amount        DECIMAL(12,2) NOT NULL,
+  slip_line_id  UUID          NULL COMMENT 'Set when deducted on a payslip',
+  PRIMARY KEY (order_id),
+  KEY ix_sp_emp (employee_id, slip_line_id),
+  CONSTRAINT fk_sp_order    FOREIGN KEY (order_id)     REFERENCES pos_order (id),
+  CONSTRAINT fk_sp_employee FOREIGN KEY (employee_id)  REFERENCES hr_employee (id),
+  CONSTRAINT fk_sp_slipline FOREIGN KEY (slip_line_id) REFERENCES pay_slip_line (id)
+) ENGINE=InnoDB;
+
+INSERT INTO pay_component (code, name, kind, taxable, counts_for_13th, is_de_minimis, is_statutory, sort_order)
+VALUES ('STAFFBUY', 'Staff food purchases', 'deduction', 0, 0, 0, 0, 320);
+INSERT INTO acc_account (code, name, account_type, normal_side, is_postable, needs_branch, parent_id)
+SELECT '6140', 'Employee meals', 'expense', 'debit', 1, 1, id FROM acc_account WHERE code = '6000';
+INSERT INTO acc_account (code, name, account_type, normal_side, is_postable, needs_branch, parent_id)
+SELECT '6150', 'Complimentary food and drinks', 'expense', 'debit', 1, 1, id FROM acc_account WHERE code = '6000';
 
 SET FOREIGN_KEY_CHECKS = 1;

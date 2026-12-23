@@ -9,7 +9,7 @@ The full plan is in the blueprint document (shared separately in Claude).
 
 | Folder | What it holds |
 |---|---|
-| `database/iorta_schema.sql` | The new database, draft 8. Creates the `iorta` database: 142 tables, 384 foreign keys, with seed data for PH contribution and tax tables and a starter chart of accounts. |
+| `database/iorta_schema.sql` | The new database, draft 9. Creates the `iorta` database: 142 tables, 384 foreign keys, with seed data for PH contribution and tax tables and a starter chart of accounts. |
 | `database/samples/` | Small test scripts used to check the design (a branch, rooms, rate rules, a reservation with deposit, a branch-to-branch transfer, a returned order, an aircon job order, a cashier punching in and logging in, payroll lookups and a balanced journal entry). |
 | `docs/` | Notes for developers. |
 
