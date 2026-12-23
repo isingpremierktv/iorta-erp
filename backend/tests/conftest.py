@@ -36,7 +36,7 @@ def _run_sql_file(conn, path: pathlib.Path) -> None:
     cursor.close()
 
 
-@pytest.fixture(scope="session", autouse=True)
+@pytest.fixture(scope="session")
 def database():
     engine = create_engine(ADMIN_URL, isolation_level="AUTOCOMMIT")
     with engine.connect() as conn:
