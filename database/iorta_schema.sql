@@ -1,5 +1,5 @@
 -- =====================================================================
--- iOrta ERP  -  database schema, draft 7
+-- iOrta ERP  -  database schema, draft 8
 -- Scope: Phase 0 (foundation) and Phase 1 (branch POS, rooms and rates,
 --        kitchen and F&B inventory, central purchasing, transfers,
 --        purchase forecasting, sync and audit)
@@ -14,6 +14,8 @@
 --                  overtime, login sessions gated by punch-in
 -- v7 (2026-12-22): HRIS details, payroll with PH contribution and tax
 --                  tables, CDS (payables, checks, petty cash), accounting
+-- v8 (2026-12-23): payment channels (QR Ph added), shift remittance by
+--                  payment method
 -- Target: MariaDB 10.11 or newer
 --
 -- Conventions
@@ -567,7 +569,11 @@ CREATE TABLE pos_payment_method (
   id            INT UNSIGNED NOT NULL AUTO_INCREMENT,
   code          VARCHAR(20)  NOT NULL,
   name          VARCHAR(60)  NOT NULL,
-  method_type   ENUM('cash','card','ewallet','bank_transfer','gift_certificate','charge','points','deposit') NOT NULL,
+  method_type   ENUM('cash','card','ewallet','qr','bank_transfer','gift_certificate','charge','points','deposit') NOT NULL,
+  provider      VARCHAR(40)  NULL COMMENT 'GCash, Maya, BDO, BPI ... for reports and reconciliation',
+  settles_to_bank_account_id INT UNSIGNED NULL COMMENT 'Where the money lands, for bank reconciliation',
+  fee_pct       DECIMAL(5,2) NOT NULL DEFAULT 0 COMMENT 'Merchant discount rate, for net-of-fee reports',
+  sort_order    SMALLINT     NOT NULL DEFAULT 100,
   opens_drawer  BOOLEAN      NOT NULL DEFAULT FALSE,
   needs_reference BOOLEAN    NOT NULL DEFAULT FALSE,
   active        BOOLEAN      NOT NULL DEFAULT TRUE,
@@ -3123,5 +3129,79 @@ INSERT INTO acc_account (code,name,account_type,normal_side,parent_id,is_postabl
   ('6130','Cash over / short','expense','debit',NULL,1,1),
   ('6190','Miscellaneous expense','expense','debit',NULL,1,1);
 UPDATE acc_account c JOIN acc_account p ON p.code = CONCAT(LEFT(c.code,1),'000') SET c.parent_id = p.id WHERE c.code <> p.code;
+
+-- =====================================================================
+-- v8: Payment channels and shift remittance by payment method
+-- =====================================================================
+ALTER TABLE pos_payment_method
+  ADD CONSTRAINT fk_paymethod_bank FOREIGN KEY (settles_to_bank_account_id) REFERENCES fin_bank_account (id);
+
+-- At shift end the cashier declares, per payment method, what they hold:
+-- counted cash, and for non-cash the totals from the card terminal batch
+-- or e-wallet app. Declared first (blind); expected is filled in after.
+CREATE TABLE pos_shift_remittance (
+  shift_id        UUID          NOT NULL,
+  method_id       INT UNSIGNED  NOT NULL,
+  declared_amount DECIMAL(12,2) NOT NULL,
+  declared_count  INT UNSIGNED  NULL COMMENT 'Number of slips or transactions',
+  expected_amount DECIMAL(12,2) NULL,
+  expected_count  INT UNSIGNED  NULL,
+  variance        DECIMAL(12,2) AS (declared_amount - expected_amount) STORED,
+  declared_by     INT UNSIGNED  NOT NULL,
+  declared_at     DATETIME(3)   NOT NULL,
+  verified_by     INT UNSIGNED  NULL,
+  note            VARCHAR(200)  NULL,
+  PRIMARY KEY (shift_id, method_id),
+  CONSTRAINT fk_srem_shift    FOREIGN KEY (shift_id)    REFERENCES pos_shift (id),
+  CONSTRAINT fk_srem_method   FOREIGN KEY (method_id)   REFERENCES pos_payment_method (id),
+  CONSTRAINT fk_srem_user     FOREIGN KEY (declared_by) REFERENCES sec_user (id),
+  CONSTRAINT fk_srem_verifier FOREIGN KEY (verified_by) REFERENCES sec_user (id),
+  CONSTRAINT ck_srem_verify   CHECK (verified_by IS NULL OR verified_by <> declared_by)
+) ENGINE=InnoDB;
+
+-- Money that moved through a shift, by payment method and kind:
+-- sales payments, deposits received, deposit refunds, and credit memo refunds.
+-- Applying a deposit to a bill moves no new money, so it is shown separately.
+CREATE OR REPLACE VIEW v_shift_money AS
+  SELECT p.shift_id, p.method_id, 'sale_payment' AS kind, COUNT(*) AS txn_count, SUM(p.amount) AS amount
+    FROM pos_payment p JOIN pos_payment_method m ON m.id = p.method_id
+   WHERE p.status = 'valid' AND m.method_type <> 'deposit'
+   GROUP BY p.shift_id, p.method_id
+  UNION ALL
+  SELECT d.shift_id, d.method_id, 'deposit_received', COUNT(*), SUM(d.amount)
+    FROM pos_deposit_move d WHERE d.move_type = 'receive' GROUP BY d.shift_id, d.method_id
+  UNION ALL
+  SELECT d.shift_id, d.method_id, 'deposit_refunded', COUNT(*), -SUM(d.amount)
+    FROM pos_deposit_move d WHERE d.move_type = 'refund' GROUP BY d.shift_id, d.method_id
+  UNION ALL
+  SELECT c.shift_id, c.refund_method_id, 'credit_memo_refund', COUNT(*), -SUM(c.total_amount)
+    FROM pos_credit_memo c WHERE c.shift_id IS NOT NULL AND c.refund_method_id IS NOT NULL
+   GROUP BY c.shift_id, c.refund_method_id
+  UNION ALL
+  SELECT p.shift_id, p.method_id, 'deposit_applied', COUNT(*), SUM(p.amount)
+    FROM pos_payment p JOIN pos_payment_method m ON m.id = p.method_id
+   WHERE p.status = 'valid' AND m.method_type = 'deposit'
+   GROUP BY p.shift_id, p.method_id;
+
+-- The remittance report: one row per payment method for a shift.
+-- expected = money that should be on hand (opening float added for cash).
+CREATE OR REPLACE VIEW v_shift_remittance AS
+  SELECT s.id AS shift_id, s.branch_id, s.business_date, s.shift_no, s.opened_by AS cashier_user_id,
+         m.id AS method_id, m.code AS method_code, m.name AS method_name, m.method_type, m.sort_order,
+         COALESCE(SUM(CASE WHEN x.kind = 'sale_payment'       THEN x.amount END), 0) AS sales_collected,
+         COALESCE(SUM(CASE WHEN x.kind = 'deposit_received'   THEN x.amount END), 0) AS deposits_received,
+         COALESCE(SUM(CASE WHEN x.kind = 'deposit_refunded'   THEN x.amount END), 0) AS deposits_refunded,
+         COALESCE(SUM(CASE WHEN x.kind = 'credit_memo_refund' THEN x.amount END), 0) AS refunds,
+         COALESCE(SUM(CASE WHEN x.kind = 'deposit_applied'    THEN x.amount END), 0) AS deposits_applied,
+         COALESCE(SUM(CASE WHEN x.kind <> 'deposit_applied'   THEN x.txn_count END), 0) AS txn_count,
+         COALESCE(SUM(CASE WHEN x.kind <> 'deposit_applied'   THEN x.amount END), 0)
+           + IF(m.method_type = 'cash', s.opening_float, 0) AS expected_on_hand,
+         r.declared_amount, r.declared_count, r.variance
+    FROM pos_shift s
+    CROSS JOIN pos_payment_method m
+    LEFT JOIN v_shift_money x ON x.shift_id = s.id AND x.method_id = m.id
+    LEFT JOIN pos_shift_remittance r ON r.shift_id = s.id AND r.method_id = m.id
+   WHERE m.active = TRUE
+   GROUP BY s.id, m.id;
 
 SET FOREIGN_KEY_CHECKS = 1;

@@ -37,3 +37,12 @@ INSERT INTO org_setting (branch_id, setting_key, value_type, value, description)
   (NULL, 'login.require_punch_in', 'bool', 'true', 'Tablet/POS login only after a DTR punch-in'),
   (NULL, 'login.idle_minutes',     'int',  '5',    'Lock the screen after this many idle minutes'),
   (NULL, 'branch.setup',           'text', 'full', 'full = locked server + tablets; compact = branch PC is also the cashier');
+
+-- Payment channels (add new ones as rows; no code change needed).
+INSERT INTO pos_payment_method (code, name, method_type, provider, opens_drawer, needs_reference, sort_order) VALUES
+  ('CASH',  'Cash',                 'cash',          NULL,    TRUE,  FALSE, 10),
+  ('GCASH', 'GCash',                'ewallet',       'GCash', FALSE, TRUE,  20),
+  ('CARD',  'Credit / debit card',  'card',          NULL,    FALSE, TRUE,  30),
+  ('QR',    'QR Ph',                'qr',            NULL,    FALSE, TRUE,  40),
+  ('BANK',  'Online bank transfer', 'bank_transfer', NULL,    FALSE, TRUE,  50),
+  ('DEP',   'Deposit applied',      'deposit',       NULL,    FALSE, FALSE, 90);

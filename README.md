@@ -9,7 +9,7 @@ The full plan is in the blueprint document (shared separately in Claude).
 
 | Folder | What it holds |
 |---|---|
-| `database/iorta_schema.sql` | The new database, draft 7. Creates the `iorta` database: 142 tables, 384 foreign keys, with seed data for PH contribution and tax tables and a starter chart of accounts. |
+| `database/iorta_schema.sql` | The new database, draft 8. Creates the `iorta` database: 142 tables, 384 foreign keys, with seed data for PH contribution and tax tables and a starter chart of accounts. |
 | `database/samples/` | Small test scripts used to check the design (a branch, rooms, rate rules, a reservation with deposit, a branch-to-branch transfer, a returned order, an aircon job order, a cashier punching in and logging in, payroll lookups and a balanced journal entry). |
 | `docs/` | Notes for developers. |
 
@@ -25,7 +25,7 @@ The full plan is in the blueprint document (shared separately in Claude).
 
 3. Open the `iorta` database in HeidiSQL (it comes with the MariaDB installer) and browse the tables.
 
-Run the test scripts in order (1 to 7); each builds on the one before.
+Run test scripts 1 to 7 in order on a freshly built database (each builds on the one before). Test script 8 (split payment and shift remittance) runs on its own after `seed_phase0.sql`.
 
 ## Planned technology
 
